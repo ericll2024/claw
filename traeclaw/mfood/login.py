@@ -218,10 +218,24 @@ class MFoodLogin:
     def get_valid_token(self) -> str:
         token = self.db.get_setting("mfood.login.token", "").strip()
         if not token:
+            try:
+                res = self.get_token(force_refresh=True)
+                new_token = res.get("token", "").strip()
+                if new_token:
+                    return new_token
+            except Exception:
+                pass
             raise RuntimeError("mFood Token 未配置，請至系統設定頁面點擊「登錄 mFood」重新獲取")
         ok, msg = self.validate_token(token)
         if ok:
             return token
+        try:
+            res = self.get_token(force_refresh=True)
+            new_token = res.get("token", "").strip()
+            if new_token:
+                return new_token
+        except Exception as e:
+            msg = f"{msg} (自動重新登錄失敗: {e})"
         raise RuntimeError(f"mFood Token 已失效（原因：{msg}），請至系統設定頁面重新登錄")
 
 

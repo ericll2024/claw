@@ -102,7 +102,7 @@ def parse_args():
     return parser.parse_args()
 
 
-def get_token():
+def get_token(force=False):
     from traeclaw.db import AppDatabase
     from traeclaw.mfood.login import MFoodLogin
     from pathlib import Path
@@ -112,6 +112,9 @@ def get_token():
     
     db = AppDatabase(db_file)
     login_handler = MFoodLogin(db, proj_root)
+    if force:
+        res = login_handler.get_token(force_refresh=True)
+        return {"token": res.get("token")}
     return {"token": login_handler.get_valid_token()}
 
 
@@ -181,7 +184,7 @@ def format_money(value):
 
 
 
-def api_count(token, resource, date_str, status):
+def api_count(token_holder, resource, date_str, status):
     import hashlib
     import hmac
     import base64
@@ -245,7 +248,7 @@ def api_count(token, resource, date_str, status):
         "x-scope": scope,
         "x-client": client,
         "x-client-version": client_version,
-        "x-token": token,
+        "x-token": token_holder["token"],
         "x-platform": "rider",
         "x-user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
     }
@@ -257,8 +260,21 @@ def api_count(token, resource, date_str, status):
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body_err = exc.read().decode("utf-8", errors="replace")
+        try:
+            err_data = json.loads(body_err)
+            if err_data.get("code") == -10001003 or "需要登錄" in str(err_data.get("note") or ""):
+                new_token_payload = get_token(force=True)
+                token_holder["token"] = new_token_payload["token"]
+        except Exception:
+            pass
         raise RuntimeError(f"mFood API query failed with HTTP {exc.code}: {body_err}") from exc
         
+    if isinstance(data, dict):
+        if data.get("code") == -10001003 or "需要登錄" in str(data.get("note") or ""):
+            new_token_payload = get_token(force=True)
+            token_holder["token"] = new_token_payload["token"]
+            raise RuntimeError(f"mFood API returned need login error: {data}")
+            
     for key in ("total", "count", "totalCount"):
         if key in data:
             return int(data[key] or 0)
@@ -344,8 +360,12 @@ def main():
     args = parse_args()
     date_str, start_ms, end_ms = day_range(args.date)
     next_date_str = (datetime.fromisoformat(date_str) + timedelta(days=1)).date().isoformat()
-    token_payload, token_retry = retry_call(get_token, "token")
-    token = token_payload["token"]
+    try:
+        token_payload, token_retry = retry_call(get_token, "token")
+    except Exception as e:
+        token_retry = {"attempt": MAX_RETRIES, "max": MAX_RETRIES, "ok": False, "label": "token", "error": str(e)}
+        token_payload = {"token": None}
+    token_holder = {"token": token_payload["token"]}
 
     finished_sql = (
         "SELECT "
@@ -393,8 +413,8 @@ def main():
         star_order_count = None
         star_order_actual_amount = None
         star_query_error = str(e)
-    api_takeouts, takeout_retry = retry_call(lambda: api_count(token, "takeouts", date_str, 4), "api_takeouts")
-    api_market, market_retry = retry_call(lambda: api_count(token, "market", date_str, 6), "api_market")
+    api_takeouts, takeout_retry = retry_call(lambda: api_count(token_holder, "takeouts", date_str, 4), "api_takeouts")
+    api_market, market_retry = retry_call(lambda: api_count(token_holder, "market", date_str, 6), "api_market")
 
     diff_takeouts = api_takeouts - shence_finished
     diff_market = api_market - shence_mall
