@@ -2524,7 +2524,12 @@ function buildStandaloneReportHtml(opts) {
     }
 
     .original-box {
-      padding: 4px 0 0 2px;
+      display: none;
+      padding: 10px 14px;
+      margin-top: 10px;
+      background: rgba(255, 255, 255, 0.02);
+      border: 1px dashed var(--card-border);
+      border-radius: 8px;
     }
     .original-label {
       font-size: 11px;
@@ -2659,13 +2664,13 @@ function buildStandaloneReportHtml(opts) {
 
       <div class="view-toggles">
         <div class="mode-btn-group">
-          <button class="mode-btn active" data-mode="bilingual">双语对照</button>
-          <button class="mode-btn" data-mode="zh-only">中文要点</button>
-          <button class="mode-btn" data-mode="en-only">仅看英文</button>
+          <button class="mode-btn active" data-mode="zh-only">中文模式</button>
+          <button class="mode-btn" data-mode="bilingual">雙語對照</button>
+          <button class="mode-btn" data-mode="en-only">英文原文</button>
         </div>
         <div class="search-input-wrap">
           <span class="search-icon">🔍</span>
-          <input type="text" class="search-input" placeholder="搜索作者、内容、关键词..." id="searchInput">
+          <input type="text" class="search-input" placeholder="搜索作者、內容、關鍵詞..." id="searchInput">
         </div>
       </div>
     </div>
@@ -2699,7 +2704,7 @@ function buildStandaloneReportHtml(opts) {
             <div class="zh-box">
               <div class="zh-header">
                 <span>🇨🇳</span>
-                <span>核心观点与中文翻译</span>
+                <span>核心觀點與中文精譯</span>
               </div>
               <div class="zh-content">${escapeHtml(c.translatedText)}</div>
             </div>
@@ -2723,12 +2728,17 @@ function buildStandaloneReportHtml(opts) {
                 <span>📅 收录时间：${escapeHtml((c.publishedAt || '').slice(0, 10))}</span>
               `}
             </div>
-            ${c.url ? `
-              <a href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer" class="action-link">
-                <span>前往查看原内容</span>
-                <span style="font-size:10px;">↗</span>
-              </a>
-            ` : ''}
+            <div class="footer-actions" style="display: flex; gap: 8px; align-items: center;">
+              <button class="toggle-en-btn" type="button" onclick="toggleCardEn(this)" style="background: transparent; border: 1px solid var(--card-border); color: var(--text-sub); font-size: 11.5px; padding: 3px 8px; border-radius: 6px; cursor: pointer; transition: all 0.15s ease;">
+                🌐 查看英文原文
+              </button>
+              ${c.url ? `
+                <a href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer" class="action-link">
+                  <span>前往查看原内容</span>
+                  <span style="font-size:10px;">↗</span>
+                </a>
+              ` : ''}
+            </div>
           </div>
         </article>
         `;
@@ -2743,8 +2753,20 @@ function buildStandaloneReportHtml(opts) {
     const searchInput = document.getElementById('searchInput');
 
     let currentFilter = 'all';
-    let currentMode = 'bilingual';
+    let currentMode = 'zh-only';
     let searchQuery = '';
+
+    function toggleCardEn(btn) {
+      const card = btn.closest('.feed-card');
+      if (!card) return;
+      const enBox = card.querySelector('.original-box');
+      if (!enBox) return;
+      const isHidden = window.getComputedStyle(enBox).display === 'none';
+      enBox.style.display = isHidden ? 'block' : 'none';
+      btn.textContent = isHidden ? '收起英文原文' : '🌐 查看英文原文';
+      btn.style.borderColor = isHidden ? 'var(--accent)' : 'var(--card-border)';
+      btn.style.color = isHidden ? 'var(--accent)' : 'var(--text-sub)';
+    }
 
     function updateCardVisibility() {
       cards.forEach(card => {
@@ -2767,15 +2789,24 @@ function buildStandaloneReportHtml(opts) {
       cards.forEach(card => {
         const zhBox = card.querySelector('.zh-box');
         const enBox = card.querySelector('.original-box');
+        const toggleBtn = card.querySelector('.toggle-en-btn');
         if (currentMode === 'zh-only') {
           if (zhBox) zhBox.style.display = '';
           if (enBox) enBox.style.display = 'none';
+          if (toggleBtn) {
+            toggleBtn.style.display = '';
+            toggleBtn.textContent = '🌐 查看英文原文';
+            toggleBtn.style.borderColor = 'var(--card-border)';
+            toggleBtn.style.color = 'var(--text-sub)';
+          }
         } else if (currentMode === 'en-only') {
           if (zhBox) zhBox.style.display = 'none';
           if (enBox) enBox.style.display = '';
+          if (toggleBtn) toggleBtn.style.display = 'none';
         } else {
           if (zhBox) zhBox.style.display = '';
           if (enBox) enBox.style.display = '';
+          if (toggleBtn) toggleBtn.style.display = 'none';
         }
       });
     }
@@ -2802,6 +2833,8 @@ function buildStandaloneReportHtml(opts) {
       searchQuery = e.target.value.toLowerCase().trim();
       updateCardVisibility();
     });
+
+    updateReadingMode();
   </script>
 </body>
 </html>`;
@@ -2888,7 +2921,7 @@ async function handleBuildersDailyDigest(env, request = null) {
     tweets.sort((a, b) => ((b.likes||0) + (b.replies||0)*2 + (b.retweets||0)*3) - ((a.likes||0) + (a.replies||0)*2 + (a.retweets||0)*3));
 
     const translatedTweets = [];
-    const topTranslateLimit = Math.min(16, tweets.length);
+    const topTranslateLimit = Math.min(24, tweets.length);
     for (let i = 0; i < topTranslateLimit; i += 4) {
       const slice = tweets.slice(i, i + 4);
       const zhArr = await Promise.all(slice.map(t => translateText(cleanTweetText(t.text), env)));
@@ -3142,7 +3175,23 @@ async function handleGetBuilderReport(request, env, path, url) {
     });
   }
 
-  return new Response(reportRow.html_content, {
+  let html = reportRow.html_content;
+  // Ensure default display in Chinese
+  if (html.includes('data-mode="bilingual" class="mode-btn active"')) {
+    html = html.replace('data-mode="bilingual" class="mode-btn active"', 'data-mode="bilingual" class="mode-btn"');
+    html = html.replace('data-mode="zh-only" class="mode-btn"', 'data-mode="zh-only" class="mode-btn active"');
+  } else if (html.includes('class="mode-btn active" data-mode="bilingual"')) {
+    html = html.replace('class="mode-btn active" data-mode="bilingual"', 'class="mode-btn" data-mode="bilingual"');
+    html = html.replace('class="mode-btn" data-mode="zh-only"', 'class="mode-btn active" data-mode="zh-only"');
+  }
+  if (html.includes("currentMode = 'bilingual'")) {
+    html = html.replace("currentMode = 'bilingual'", "currentMode = 'zh-only'");
+  }
+  if (!html.includes('.original-box { display: none; }') && !html.includes('.original-box {\n      display: none;')) {
+    html = html.replace('.original-box {', '.original-box {\n      display: none;');
+  }
+
+  return new Response(html, {
     status: 200,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
