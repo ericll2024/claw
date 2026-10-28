@@ -1214,13 +1214,22 @@ function closeRunLogModal() {
 }
 
 async function deleteRun(runId, button) {
-  button.disabled = true;
+  if (button) button.disabled = true;
   try {
     await api(`/api/runs/${encodeURIComponent(runId)}/delete`, { method: "POST" });
-    delete runsCache[runsCacheKey(selectedAgentId)];
-    queueRunsLoad(selectedAgentId, true);
+    const row = button ? button.closest("tr[data-run-id]") : document.querySelector(`tr[data-run-id="${runId}"]`);
+    if (row) {
+      row.style.transition = "opacity 0.2s ease, transform 0.2s ease";
+      row.style.opacity = "0";
+      setTimeout(() => { try { row.remove(); } catch(e){} }, 200);
+    }
+    Object.keys(runsCache).forEach((k) => delete runsCache[k]);
+    if (selectedAgentId) queueRunsLoad(selectedAgentId, true);
+    if (typeof loadGlobalRuns === "function" && adminView === "history") {
+      await loadGlobalRuns();
+    }
   } finally {
-    button.disabled = false;
+    if (button) button.disabled = false;
   }
 }
 

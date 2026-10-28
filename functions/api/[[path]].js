@@ -273,6 +273,16 @@ export async function onRequest(context) {
       return handleGetAllRuns(url, env);
     }
 
+    if (path.startsWith("/api/runs/") && path.endsWith("/delete") && request.method === "POST") {
+      const runId = decodeURIComponent(path.slice("/api/runs/".length, -"/delete".length));
+      return handleDeleteRun(runId, env);
+    }
+
+    if (path.startsWith("/api/runs/") && request.method === "DELETE") {
+      const runId = decodeURIComponent(path.slice("/api/runs/".length));
+      return handleDeleteRun(runId, env);
+    }
+
     if (path.startsWith("/api/task-groups/") && path.endsWith("/alias") && request.method === "POST") {
       const agentId = decodeURIComponent(path.slice("/api/task-groups/".length, -"/alias".length));
       return handleSaveAgentAlias(agentId, request, env);
@@ -1548,6 +1558,24 @@ async function handleGetAllRuns(url, env) {
 
   const has_next = (offset + runs.length) < total;
   return jsonResponse({ runs, total, limit, offset, has_next });
+}
+
+async function handleDeleteRun(runId, env) {
+  if (!env.DB) return jsonResponse({ error: "Database not available" }, 500);
+  try {
+    const id = parseInt(runId, 10);
+    if (isNaN(id)) return jsonResponse({ error: "Invalid run ID" }, 400);
+
+    try {
+      await env.DB.prepare("DELETE FROM task_results WHERE run_id = ?").bind(id).run();
+    } catch (e) {}
+
+    await env.DB.prepare("DELETE FROM task_runs WHERE id = ?").bind(id).run();
+
+    return jsonResponse({ ok: true, deleted_id: id });
+  } catch (err) {
+    return jsonResponse({ error: err.message || String(err) }, 500);
+  }
 }
 
 function md5Pure(string) {
