@@ -97,7 +97,7 @@ const taskWorkflows = {
 
 let agents = [];
 let selectedAgentId = "";
-let selectedDetailTab = "tasks";
+let selectedDetailTab = "runs";
 let runLimitMode = "10";
 let customRunLimit = "25";
 let runsCache = {};
@@ -105,6 +105,14 @@ let editingAlias = false;
 let loadingRunsKey = "";
 let runsOffset = 0;
 const weekdayLabels = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"];
+
+function findTask(taskId) {
+  for (const agent of agents) {
+    const t = (agent.tasks || []).find(x => x.id === taskId);
+    if (t) return t;
+  }
+  return null;
+}
 
 async function api(path, options = {}) {
   const token = localStorage.getItem("traeclaw_token");
@@ -373,11 +381,11 @@ function renderAgentDetail() {
       </div>
     </div>
     <div class="detail-tabs" role="tablist" aria-label="任務詳情">
-      <button class="tab-button${selectedDetailTab === "tasks" ? " active" : ""}" type="button" data-detail-tab="tasks">任務列表</button>
       <button class="tab-button${selectedDetailTab === "runs" ? " active" : ""}" type="button" data-detail-tab="runs">最近運行結果</button>
+      <button class="tab-button${selectedDetailTab === "tasks" ? " active" : ""}" type="button" data-detail-tab="tasks">任務列表</button>
     </div>
     <div class="detail-content">
-      ${selectedDetailTab === "tasks" ? renderTaskList(agent) : renderRunsPanel(agent)}
+      ${selectedDetailTab === "runs" ? renderRunsPanel(agent) : renderTaskList(agent)}
     </div>
   `;
   if (selectedDetailTab === "runs") {
@@ -487,7 +495,6 @@ function renderRunsTable(runs, total, isLoading) {
             <th class="col-run-notify">TG 通知</th>
             <th class="col-run-duration">耗時</th>
             <th class="col-run-summary">結果摘要</th>
-            <th class="col-run-actions">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -526,25 +533,35 @@ function renderRunRow(run) {
     notifyLabel = `<span class="badge" style="background: transparent; border: 1px solid var(--line); color: var(--muted);">未發送</span>`;
   }
 
+  const isBuildersDigest = run.task_id === "builders.daily_digest";
+  const reportUrl = run.report_url || (isBuildersDigest ? (findTask("builders.daily_digest")?.report_url || "/reports/builders/latest.html?token=b_sec_builders_2026") : null);
+  const summaryText = run.summary || run.stderr || run.stdout || "無";
+
   return `
-    <tr>
-      <td>${escapeHtml(formatDate(run.started_at))}</td>
-      <td>
+    <tr data-run-id="${escapeHtml(run.id)}">
+      <td class="col-run-time">${escapeHtml(formatDate(run.started_at))}</td>
+      <td class="col-run-task">
         <strong>${escapeHtml(run.task_name || run.task_id)}</strong>
-        <span>${escapeHtml(run.task_id)}</span>
+        <span class="subtask-id">${escapeHtml(run.task_id)}</span>
       </td>
-      <td>${statusBadge(run.status)}</td>
-      <td>${escapeHtml(triggerLabel)}</td>
-      <td>${notifyLabel}</td>
-      <td>${escapeHtml(formatDuration(run.duration_ms))}</td>
-      <td class="run-summary">${escapeHtml(run.summary || run.stderr || run.stdout || "無")}</td>
-      <td style="text-align: center; vertical-align: middle;">
-        <div style="display: flex; flex-direction: column; gap: 6px; align-items: center; justify-content: center;">
-          ${run.task_id === "builders.daily_digest" ? `
-            <a class="button small-btn" href="${escapeHtml(state.tasks?.find(t => t.id === 'builders.daily_digest')?.report_url || '/reports/builders/latest.html?token=b_sec_builders_2026')}" target="_blank" style="padding: 3px 6px; font-size: 11px; white-space: nowrap; width: 100px; text-decoration: none; text-align: center; color: var(--accent);">查看報告 ↗</a>
+      <td class="col-run-status">${statusBadge(run.status)}</td>
+      <td class="col-run-trigger">${escapeHtml(triggerLabel)}</td>
+      <td class="col-run-notify">${notifyLabel}</td>
+      <td class="col-run-duration">${escapeHtml(formatDuration(run.duration_ms))}</td>
+      <td class="col-run-summary run-summary">
+        <div class="run-summary-box">
+          <div class="run-summary-text">${escapeHtml(summaryText)}</div>
+          ${reportUrl ? `
+            <div class="run-summary-more">
+              <a class="run-report-btn" href="${escapeHtml(reportUrl)}" target="_blank" title="查看完整諮詢報告">
+                <i class="ti ti-external-link"></i> 查看更多（完整內容）
+              </a>
+            </div>
           ` : ''}
-          <button class="button small-btn" data-action="view-run-log" data-run-id="${escapeHtml(run.id)}" style="padding: 3px 6px; font-size: 11px; white-space: nowrap; width: 100px;">查看運行日誌</button>
-          <button class="button danger small-btn" data-action="delete-run" data-run-id="${escapeHtml(run.id)}" style="padding: 3px 6px; font-size: 11px; white-space: nowrap; width: 100px;">刪除</button>
+          <div class="run-row-tools">
+            <button class="run-mini-action" type="button" data-action="view-run-log" data-run-id="${escapeHtml(run.id)}" title="查看運行日誌">日誌</button>
+            <button class="run-mini-action danger" type="button" data-action="delete-run" data-run-id="${escapeHtml(run.id)}" title="刪除此記錄">刪除</button>
+          </div>
         </div>
       </td>
     </tr>
@@ -1403,6 +1420,12 @@ if (agentDetail) {
       return;
     }
 
+    const runRow = event.target.closest("tr[data-run-id]");
+    if (runRow && !event.target.closest("button, a, input, select")) {
+      openRunLogModal(runRow.dataset.runId);
+      return;
+    }
+
     const viewConfigBtn = event.target.closest("button[data-view-config]");
     if (viewConfigBtn) {
       event.stopPropagation();
@@ -2239,13 +2262,11 @@ function renderGlobalRuns(runs, hasNext, limitMode) {
           <tr>
             <th class="col-run-time">時間</th>
             <th class="col-run-task">子任務</th>
-            <th class="col-run-agent">分類</th>
             <th class="col-run-status">狀態</th>
             <th class="col-run-trigger">觸發</th>
             <th class="col-run-notify">TG 通知</th>
             <th class="col-run-duration">耗時</th>
             <th class="col-run-summary">結果摘要</th>
-            <th class="col-run-actions">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -2277,23 +2298,35 @@ function renderGlobalRunRow(run) {
     notifyLabel = '<span class="badge" style="background: transparent; border: 1px solid var(--line); color: var(--muted);">未發送</span>';
   }
 
+  const isBuildersDigest = run.task_id === "builders.daily_digest";
+  const reportUrl = run.report_url || (isBuildersDigest ? (findTask("builders.daily_digest")?.report_url || "/reports/builders/latest.html?token=b_sec_builders_2026") : null);
+  const summaryText = run.summary || run.stderr || run.stdout || "無";
+
   return `
-    <tr>
-      <td>${escapeHtml(formatDate(run.started_at))}</td>
-      <td>
+    <tr data-run-id="${escapeHtml(run.id)}">
+      <td class="col-run-time">${escapeHtml(formatDate(run.started_at))}</td>
+      <td class="col-run-task">
         <strong>${escapeHtml(run.task_name || run.task_id)}</strong>
-        <span>${escapeHtml(run.task_id)}</span>
+        <span class="subtask-id">${escapeHtml(run.task_id)}${run.agent_name ? ` · ${escapeHtml(run.agent_name)}` : ''}</span>
       </td>
-      <td><span class="badge agent-badge">${escapeHtml(run.agent_name || run.agent_id || "默認")}</span></td>
-      <td>${statusBadge(run.status)}</td>
-      <td>${escapeHtml(triggerLabel)}</td>
-      <td>${notifyLabel}</td>
-      <td>${escapeHtml(formatDuration(run.duration_ms))}</td>
-      <td class="run-summary">${escapeHtml(run.summary || run.stderr || run.stdout || "無")}</td>
-      <td style="text-align: center; vertical-align: middle;">
-        <div style="display: flex; flex-direction: column; gap: 6px; align-items: center; justify-content: center;">
-          <button class="button small-btn" data-action="view-run-log" data-run-id="${escapeHtml(run.id)}" style="padding: 3px 6px; font-size: 11px; white-space: nowrap; width: 100px;">查看日誌</button>
-          <button class="button danger small-btn" data-action="delete-run" data-run-id="${escapeHtml(run.id)}" style="padding: 3px 6px; font-size: 11px; white-space: nowrap; width: 100px;">刪除</button>
+      <td class="col-run-status">${statusBadge(run.status)}</td>
+      <td class="col-run-trigger">${escapeHtml(triggerLabel)}</td>
+      <td class="col-run-notify">${notifyLabel}</td>
+      <td class="col-run-duration">${escapeHtml(formatDuration(run.duration_ms))}</td>
+      <td class="col-run-summary run-summary">
+        <div class="run-summary-box">
+          <div class="run-summary-text">${escapeHtml(summaryText)}</div>
+          ${reportUrl ? `
+            <div class="run-summary-more">
+              <a class="run-report-btn" href="${escapeHtml(reportUrl)}" target="_blank" title="查看完整資訊報告">
+                <i class="ti ti-external-link"></i> 查看更多（完整內容）
+              </a>
+            </div>
+          ` : ''}
+          <div class="run-row-tools">
+            <button class="run-mini-action" type="button" data-action="view-run-log" data-run-id="${escapeHtml(run.id)}" title="查看日誌">日誌</button>
+            <button class="run-mini-action danger" type="button" data-action="delete-run" data-run-id="${escapeHtml(run.id)}" title="刪除記錄">刪除</button>
+          </div>
         </div>
       </td>
     </tr>
@@ -2377,6 +2410,12 @@ if (globalRunsContainer) {
       if (confirm("確定要刪除這條執行記錄嗎？")) {
         deleteRun(deleteBtn.dataset.runId, deleteBtn).then(() => loadGlobalRuns());
       }
+      return;
+    }
+
+    const runRow = event.target.closest("tr[data-run-id]");
+    if (runRow && !event.target.closest("button, a, input, select")) {
+      openRunLogModal(runRow.dataset.runId, globalRunsData);
       return;
     }
   });
