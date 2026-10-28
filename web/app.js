@@ -721,7 +721,30 @@ function renderTaskRow(task, idx, total) {
 
 function renderScheduleEditor(task) {
   const schedule = task.schedule || {};
-  const times = schedule.times || [];
+  let times = Array.isArray(schedule.times) ? [...schedule.times] : [];
+  let weekdays = Array.isArray(schedule.weekdays) ? schedule.weekdays : null;
+
+  // Fallback if schedule is unconfigured or only has a text label like "每天 08:30"
+  if (!times.length) {
+    const label = task.schedule_label || task.default_schedule_label || schedule.label || "";
+    const m = label.match(/(\d{1,2}:\d{2})/);
+    if (m) {
+      times = [m[1].padStart(5, "0")];
+    }
+  }
+  if (!weekdays || weekdays.length === 0) {
+    const label = task.schedule_label || task.default_schedule_label || schedule.label || "";
+    if (label.includes("每天") || !label) {
+      weekdays = [0, 1, 2, 3, 4, 5, 6];
+    } else if (label.includes("工作日")) {
+      weekdays = [0, 1, 2, 3, 4];
+    } else if (label.includes("周末")) {
+      weekdays = [5, 6];
+    } else {
+      weekdays = [0, 1, 2, 3, 4, 5, 6];
+    }
+  }
+
   const isDateRange = schedule.mode === "date_range";
   const effectiveChatId = schedule.telegram_chat_id || task.telegram_chat_id || "";
   return `
@@ -760,7 +783,7 @@ function renderScheduleEditor(task) {
         <div class="weekday-list" style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;">
           ${weekdayLabels.map((label, index) => `
             <label class="check-label" style="display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer;">
-              <input data-schedule-weekday type="checkbox" value="${index}"${(schedule.weekdays || []).includes(index) ? " checked" : ""} style="margin: 0; width: 15px; height: 15px;" />
+              <input data-schedule-weekday type="checkbox" value="${index}"${(weekdays || []).includes(index) ? " checked" : ""} style="margin: 0; width: 15px; height: 15px;" />
               <span>${escapeHtml(label)}</span>
             </label>
           `).join("")}

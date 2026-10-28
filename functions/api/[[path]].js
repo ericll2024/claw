@@ -912,7 +912,12 @@ async function handleGetTasks(env) {
       schedule_label: "每天 08:30",
       default_schedule_label: "每天 08:30",
       description: "基于 follow-builders 聚合全球顶级 AI 开发者与研究者（如 Swyx, Karpathy 等）的推文、播客与技术博客，生成双语精选 HTML 独立报告并推送 Telegram 摘要。",
-      schedule: { label: "每天 08:30" },
+      schedule: {
+        mode: "long_term",
+        weekdays: [0, 1, 2, 3, 4, 5, 6],
+        times: ["08:30"],
+        label: "每天 08:30"
+      },
       next_run_at: null,
       last_run_at: null,
       last_status: "idle",
