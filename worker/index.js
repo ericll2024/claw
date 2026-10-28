@@ -3363,12 +3363,28 @@ async function handleRunTask(taskId, request, env, triggerType = "manual") {
       try {
         const cleanSummary = summaryText.split(String.fromCharCode(92) + "n").join(String.fromCharCode(10)).trim();
         const messageText = cleanSummary || `${TASK_NAME_MAP[taskId] || taskId} 运行${executionStatus === "success" ? "成功" : "失败"}`;
-        const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        let tgResp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ chat_id: targetChat, text: messageText })
         });
-        const tgData = await tgResp.json();
+        let tgData = await tgResp.json();
+
+        // Auto-heal: If Telegram upgraded the group to a supergroup, automatically migrate chat ID and retry immediately!
+        if (!tgData.ok && tgData.parameters && tgData.parameters.migrate_to_chat_id) {
+          const newChatId = String(tgData.parameters.migrate_to_chat_id);
+          try {
+            await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, is_secret, updated_at) VALUES (?, ?, 0, datetime('now'))")
+              .bind(`task.${taskId}.telegram_chat_id`, newChatId).run();
+          } catch(e) {}
+          tgResp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chat_id: newChatId, text: messageText })
+          });
+          tgData = await tgResp.json();
+        }
+
         if (tgData.ok) {
           notifyStatus = "sent";
         } else {
