@@ -10,9 +10,17 @@ export async function onRequest(context) {
     }
     if (path === "/api/builders/digest/run" && (request.method === "POST" || request.method === "GET")) {
       const tokenQuery = (url.searchParams.get("token") || "").trim();
-      const configuredToken = await settingValue(env, "builders.share_token", "b_sec_builders_2026");
       const authenticated = await isAuth(request, env);
-      if (!authenticated && (!tokenQuery || tokenQuery !== configuredToken)) {
+      let authorized = authenticated;
+      if (!authorized && tokenQuery && env.DB) {
+        try {
+          const latestRow = await env.DB.prepare("SELECT token FROM builder_reports ORDER BY date DESC LIMIT 1").first();
+          if (latestRow && latestRow.token && tokenQuery === latestRow.token) authorized = true;
+          const trigRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'builders.trigger_token'").first();
+          if (trigRow && trigRow.value && tokenQuery === trigRow.value) authorized = true;
+        } catch (e) {}
+      }
+      if (!authorized) {
         return jsonResponse({ error: "Unauthorized" }, 401);
       }
       const notify = url.searchParams.get("notify") === "1" || url.searchParams.get("notify") === "true";
@@ -24,8 +32,7 @@ export async function onRequest(context) {
     }
     if (path === "/api/internal/translate" && request.method === "POST") {
       const authHeader = request.headers.get("X-Internal-Token") || "";
-      const expectedToken = await settingValue(env, "builders.share_token", "b_sec_builders_2026");
-      if (authHeader !== expectedToken && authHeader !== "b_sec_builders_2026") {
+      if (authHeader !== "tc_internal_ai_bridge_v1") {
         return jsonResponse({ error: "Unauthorized" }, 401);
       }
       try {
@@ -772,7 +779,7 @@ async function handleLogout(request, env) {
 async function handleGetTasks(env) {
   let ssqLatest = null, ssqCount = null, dltLatest = null, dltCount = null;
   let builderSummary = "AI Builders 资讯精选就绪";
-  let builderShareToken = "b_sec_builders_2026";
+  let builderShareToken = "";
 
   if (env.DB) {
     ssqLatest = await env.DB.prepare("SELECT issue_code, draw_date, red1, red2, red3, red4, red5, red6, blue FROM ssq_draws ORDER BY issue_code DESC LIMIT 1").first();
@@ -780,10 +787,11 @@ async function handleGetTasks(env) {
     dltLatest = await env.DB.prepare("SELECT draw_num, draw_time, front_1, front_2, front_3, front_4, front_5, back_1, back_2 FROM dlt_results ORDER BY draw_num DESC LIMIT 1").first();
     dltCount = await env.DB.prepare("SELECT count(*) as count FROM dlt_results").first();
     try {
-      const bRow = await env.DB.prepare("SELECT summary FROM builder_reports ORDER BY date DESC LIMIT 1").first();
-      if (bRow && bRow.summary) builderSummary = bRow.summary;
-      const tokRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'builders.share_token'").first();
-      if (tokRow && tokRow.value) builderShareToken = tokRow.value;
+      const bRow = await env.DB.prepare("SELECT summary, token FROM builder_reports ORDER BY date DESC LIMIT 1").first();
+      if (bRow) {
+        if (bRow.summary) builderSummary = bRow.summary;
+        if (bRow.token) builderShareToken = bRow.token;
+      }
     } catch (e) {}
   }
 
@@ -1001,7 +1009,7 @@ async function handleGetTasks(env) {
       last_run_at: null,
       last_status: "idle",
       latest_result_summary: builderSummary,
-      report_url: `/reports/builders/latest.html?token=${builderShareToken}`,
+      report_url: builderShareToken ? `/reports/builders/latest.html?token=${builderShareToken}` : "/reports/builders/latest.html",
       token: builderShareToken
     }
   ];
@@ -2074,7 +2082,7 @@ async function translateBatch(texts, env = null) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Internal-Token": "b_sec_builders_2026"
+        "X-Internal-Token": "tc_internal_ai_bridge_v1"
       },
       body: JSON.stringify({ texts: toTranslateTexts }),
       signal: AbortSignal.timeout(15000)
@@ -2099,6 +2107,12 @@ async function translateBatch(texts, env = null) {
 async function translateText(text, env = null) {
   const arr = await translateBatch([text], env);
   return arr[0] || text || "";
+}
+
+function generateRandomToken(bytesLen = 16) {
+  const buf = new Uint8Array(bytesLen);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, b => b.toString(16).padStart(2, "0")).join("");
 }
 
 function escapeHtml(str) {
@@ -2269,25 +2283,6 @@ function buildStandaloneReportHtml(opts) {
       display: flex;
       align-items: center;
       gap: 12px;
-    }
-    .auth-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 11px;
-      font-weight: 500;
-      color: var(--accent-emerald);
-      background: rgba(16, 185, 129, 0.1);
-      border: 1px solid rgba(16, 185, 129, 0.25);
-      padding: 4px 10px;
-      border-radius: 20px;
-    }
-    .auth-dot {
-      width: 6px;
-      height: 6px;
-      background: var(--accent-emerald);
-      border-radius: 50%;
-      box-shadow: 0 0 8px var(--accent-emerald);
     }
     .archive-select {
       background: #1e293b;
@@ -2729,14 +2724,10 @@ function buildStandaloneReportHtml(opts) {
         </div>
       </a>
       <div class="header-right">
-        <div class="auth-badge">
-          <span class="auth-dot"></span>
-          <span>专属授权已验证</span>
-        </div>
         <select class="archive-select" onchange="if(this.value) location.href=this.value">
           <option value="">📅 切换历史日报</option>
           ${pastDates.map(p => `
-            <option value="${baseUrl}/reports/builders/${p.date}.html?token=${shareToken}" ${p.date === dateStr ? "selected" : ""}>
+            <option value="${baseUrl}/reports/builders/${p.date}.html?token=${encodeURIComponent(p.token || shareToken)}" ${p.date === dateStr ? "selected" : ""}>
               ${p.date} ${p.date === dateStr ? "(今日最新)" : ""}
             </option>
           `).join("")}
@@ -3027,17 +3018,14 @@ async function handleBuildersDailyDigest(env, request = null) {
     let shareToken = "";
     if (env.DB) {
       try {
-        const stRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'builders.share_token'").first();
-        if (stRow && stRow.value) shareToken = stRow.value;
+        const existingRow = await env.DB.prepare("SELECT token FROM builder_reports WHERE date = ?").bind(dateStr).first();
+        if (existingRow && existingRow.token && existingRow.token !== "b_sec_builders_2026") {
+          shareToken = existingRow.token;
+        }
       } catch (e) {}
     }
     if (!shareToken) {
-      shareToken = "b_sec_" + Math.random().toString(36).slice(2, 10);
-      if (env.DB) {
-        try {
-          await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, is_secret, updated_at) VALUES ('builders.share_token', ?, 0, datetime('now'))").bind(shareToken).run();
-        } catch (e) {}
-      }
+      shareToken = generateRandomToken(16);
     }
 
     const fetchSafeJson = async (url) => {
@@ -3153,14 +3141,14 @@ async function handleBuildersDailyDigest(env, request = null) {
     const totalCount = allCards.length;
     const reportTitle = `AI Builders 每日精选资讯 (${dateStr})`;
 
-    let pastDates = [{ date: dateStr, title: reportTitle }];
+    let pastDates = [{ date: dateStr, title: reportTitle, token: shareToken }];
     if (env.DB) {
       try {
-        const pRows = await env.DB.prepare("SELECT date, title FROM builder_reports ORDER BY date DESC LIMIT 30").all();
+        const pRows = await env.DB.prepare("SELECT date, title, token FROM builder_reports ORDER BY date DESC LIMIT 30").all();
         if (pRows && pRows.results && pRows.results.length > 0) {
           pastDates = pRows.results;
           if (!pastDates.some(p => p.date === dateStr)) {
-            pastDates.unshift({ date: dateStr, title: reportTitle });
+            pastDates.unshift({ date: dateStr, title: reportTitle, token: shareToken });
           }
         }
       } catch (e) {}
@@ -3240,9 +3228,6 @@ async function handleGetBuilderReport(request, env, path, url) {
   }
   if (!date) date = "latest";
 
-  const tokenQuery = (url.searchParams.get("token") || "").trim();
-  const configuredToken = await settingValue(env, "builders.share_token", "b_sec_builders_2026");
-
   let reportRow = null;
   if (env.DB) {
     try {
@@ -3254,82 +3239,30 @@ async function handleGetBuilderReport(request, env, path, url) {
     } catch (e) {}
   }
 
-  // STRICT TOKEN ENFORCEMENT:
-  // Must provide a valid ?token= parameter matching either the configured shared token or the report's token.
-  // Access without a valid token is strictly blocked to avoid unauthorized link sharing/leakage.
-  let authorized = false;
-  if (tokenQuery) {
-    if (tokenQuery === configuredToken) {
-      authorized = true;
-    } else if (reportRow && reportRow.token && tokenQuery === reportRow.token) {
-      authorized = true;
-    }
-  }
-
-  if (!authorized) {
-    const unauthHtml = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>未授权访问 - AI Builders 资讯</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #090d16; color: #f8fafc; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
-    .card { background: #111827; border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 16px; padding: 40px 28px; max-width: 440px; text-align: center; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.6); }
-    .icon { font-size: 48px; margin-bottom: 16px; }
-    h1 { font-size: 20px; font-weight: 700; margin: 0 0 12px; color: #fff; }
-    p { font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 24px; }
-    .badge { display: inline-block; background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 6px; margin-bottom: 16px; }
-    a { display: inline-block; background: #2563eb; color: #fff; padding: 10px 20px; border-radius: 8px; text-decoration: none; font-size: 14px; font-weight: 600; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="icon">🔒</div>
-    <div class="badge">401 专属授权保护</div>
-    <h1>需要专属授权 Token</h1>
-    <p>该 AI Builders 资讯报告受专属授权保护，未提供有效授权 Token 无法直接查看，以避免链接泄露。<br><br>请使用 Telegram 每日推送中的专属授权链接打开，或在控制台任务列表直接点击“查看更多”按钮跳转。</p>
-    <a href="/login">前往控制台</a>
-  </div>
-</body>
-</html>`;
-    return new Response(unauthHtml, {
-      status: 401,
+  if (!reportRow) {
+    return new Response("404 Not Found: Builder report not found.", {
+      status: 404,
       headers: {
-        "Content-Type": "text/html; charset=utf-8",
+        "Content-Type": "text/plain; charset=utf-8",
         "Cache-Control": "no-store, no-cache, must-revalidate"
       }
     });
   }
 
-  if (!reportRow) {
-    const notFoundHtml = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>报告未生成 - AI Builders 资讯</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #090d16; color: #f8fafc; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
-    .card { background: #111827; border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 16px; padding: 40px 28px; max-width: 440px; text-align: center; }
-    .icon { font-size: 48px; margin-bottom: 16px; }
-    h1 { font-size: 20px; font-weight: 700; margin: 0 0 12px; color: #fff; }
-    p { font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 24px; }
-    a { display: inline-block; background: #2563eb; color: #fff; padding: 10px 20px; border-radius: 8px; text-decoration: none; font-size: 14px; font-weight: 600; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="icon">📄</div>
-    <h1>暂无该日期的资讯报告</h1>
-    <p>日期：${escapeHtml(date)}。今日报告将在定时任务执行后自动生成，也可在控制台手动运行一次。</p>
-    <a href="/">返回控制台</a>
-  </div>
-</body>
-</html>`;
-    return new Response(notFoundHtml, {
-      status: 404,
-      headers: { "Content-Type": "text/html; charset=utf-8" }
+  // STRICT SERVER-LEVEL TOKEN VERIFICATION:
+  // 1. Session-authenticated user in TraeClaw dashboard (cookie/bearer token) is granted access.
+  // 2. Direct external visitor MUST provide ?token= strictly matching the report's stored random token in D1.
+  const authenticated = await isAuth(request, env);
+  const tokenQuery = (url.searchParams.get("token") || "").trim();
+  const tokenMatches = Boolean(tokenQuery && reportRow.token && tokenQuery === reportRow.token);
+
+  if (!authenticated && !tokenMatches) {
+    return new Response("401 Unauthorized: Valid random report token required.", {
+      status: 401,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store, no-cache, must-revalidate"
+      }
     });
   }
 
@@ -3353,18 +3286,14 @@ async function handleGetBuilderReport(request, env, path, url) {
     status: 200,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "public, max-age=180"
+      "Cache-Control": "private, no-cache"
     }
   });
 }
 
-
 async function handleListBuilderReports(request, env, url = null) {
   const authenticated = await isAuth(request, env);
-  const tokenQuery = url ? (url.searchParams.get("token") || "").trim() : "";
-  const configuredToken = await settingValue(env, "builders.share_token", "b_sec_builders_2026");
-
-  if (!authenticated && (!tokenQuery || tokenQuery !== configuredToken)) {
+  if (!authenticated) {
     return jsonResponse({ error: "Unauthorized" }, 401);
   }
 

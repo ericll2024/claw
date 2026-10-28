@@ -534,7 +534,7 @@ function renderRunRow(run) {
   }
 
   const isBuildersDigest = run.task_id === "builders.daily_digest";
-  const reportUrl = run.report_url || (isBuildersDigest ? (findTask("builders.daily_digest")?.report_url || "/reports/builders/latest.html?token=b_sec_builders_2026") : null);
+  const reportUrl = run.report_url || (isBuildersDigest ? (findTask("builders.daily_digest")?.report_url || "/reports/builders/latest.html") : null);
   const summaryText = run.summary || run.stderr || run.stdout || "無";
 
   return `
@@ -2306,7 +2306,7 @@ function renderGlobalRunRow(run) {
   }
 
   const isBuildersDigest = run.task_id === "builders.daily_digest";
-  const reportUrl = run.report_url || (isBuildersDigest ? (findTask("builders.daily_digest")?.report_url || "/reports/builders/latest.html?token=b_sec_builders_2026") : null);
+  const reportUrl = run.report_url || (isBuildersDigest ? (findTask("builders.daily_digest")?.report_url || "/reports/builders/latest.html") : null);
   const summaryText = run.summary || run.stderr || run.stdout || "無";
 
   return `

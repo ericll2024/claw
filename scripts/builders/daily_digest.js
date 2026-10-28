@@ -640,7 +640,8 @@ async function run() {
   }
 
   const allCards = [...podcastItems, ...translatedTweets];
-  const shareToken = 'b_sec_builders_2026';
+  const crypto = require('crypto');
+  const shareToken = crypto.randomBytes(16).toString('hex');
   const baseUrl = 'https://claw.mftbrp.top';
   const reportTitle = `AI Builders 每日精选资讯 (${dateStr})`;
 
