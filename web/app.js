@@ -674,19 +674,6 @@ function renderTaskRow(task, idx, total) {
         <div class="task-desc" style="margin-top: 4px; font-size: 12px; color: var(--muted); max-width: 420px; line-height: 1.4;">
           ${escapeHtml(task.note || (task.schedule && task.schedule.note) || task.description || "")}
         </div>
-        ${task.id === "builders.daily_digest" && task.latest_result_summary ? `
-          <div class="task-digest-preview" style="margin-top: 8px; font-size: 12px; color: var(--text); background: rgba(56, 189, 248, 0.06); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 6px; padding: 8px 10px; max-width: 440px; line-height: 1.5;">
-            <div style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 4px; display: flex; align-items: center; gap: 4px;">
-              <span>⚡️ 最新资讯摘要速览</span>
-            </div>
-            <div style="color: var(--text); white-space: pre-wrap; font-size: 11.5px; max-height: 85px; overflow-y: auto;">${escapeHtml(task.latest_result_summary.length > 220 ? task.latest_result_summary.slice(0, 220) + '...' : task.latest_result_summary)}</div>
-            <div style="margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(56, 189, 248, 0.2);">
-              <a href="${escapeHtml(task.report_url || '/reports/builders/latest.html?token=b_sec_builders_2026')}" target="_blank" rel="noopener noreferrer" style="color: var(--accent); font-weight: 600; text-decoration: none; font-size: 12px; display: inline-flex; align-items: center; gap: 3px;">
-                <span>📖 查看更多 (完整双语报告)</span> <span>↗</span>
-              </a>
-            </div>
-          </div>
-        ` : ''}
         ${task.config_preview ? `
           <div class="task-config-preview" style="margin-top: 6px; font-size: 11px; color: var(--accent); background: rgba(37, 111, 108, 0.08); padding: 3px 8px; border-radius: 4px; display: inline-flex; align-items: center; gap: 4px; font-family: monospace; border: 1px solid rgba(37, 111, 108, 0.15);">
             <span style="font-size: 12px; line-height: 1;">⚙️</span> <span>${escapeHtml(task.config_preview)}</span>
