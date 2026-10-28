@@ -702,9 +702,6 @@ function renderTaskRow(task, idx, total) {
       <td style="text-align: right;">
         <div class="task-actions" style="display: inline-flex; gap: 6px; align-items: center;">
           ${sortActionsHtml}
-          ${task.id === "builders.daily_digest" ? `
-            <a class="button" href="${escapeHtml(task.report_url || '/reports/builders/latest.html?token=b_sec_builders_2026')}" target="_blank" style="text-decoration: none; color: var(--accent);">查看報告</a>
-          ` : ''}
           <button class="button" data-view-workflow="${escapeHtml(task.id)}">工作流</button>
           <button class="button" data-edit-schedule="${escapeHtml(task.id)}">編輯</button>
           <button class="button" data-view-config="${escapeHtml(task.id)}">配置</button>
