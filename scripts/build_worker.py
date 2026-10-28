@@ -46,7 +46,7 @@ export default {{
       const isApiRequest = path.startsWith("/api/");
       const authenticated = await isAuth(request, env);
 
-      if ((isHtmlRequest || isApiRequest) && path !== "/api/login" && path !== "/api/login/challenge" && path !== "/api/captcha" && !path.startsWith("/api/builders/report")) {{
+      if ((isHtmlRequest || isApiRequest) && path !== "/api/login" && path !== "/api/login/challenge" && path !== "/api/captcha" && !path.startsWith("/api/builders/report") && path !== "/api/debug/translate" && path !== "/api/internal/translate") {{
         if (!authenticated) {{
           if (isApiRequest) {{
             return jsonResponse({{ error: "Unauthorized" }}, 401);

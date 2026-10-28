@@ -27,8 +27,87 @@ async function handlePagesApiRequest(context) {
       if (!authenticated && (!tokenQuery || tokenQuery !== configuredToken)) {
         return jsonResponse({ error: "Unauthorized" }, 401);
       }
+      const notify = url.searchParams.get("notify") === "1" || url.searchParams.get("notify") === "true";
+      if (notify) {
+        return handleRunTask("builders.daily_digest", request, env, "schedule");
+      }
       const res = await handleBuildersDailyDigest(env, request);
       return jsonResponse(res);
+    }
+    if (path === "/api/internal/translate" && request.method === "POST") {
+      const authHeader = request.headers.get("X-Internal-Token") || "";
+      const expectedToken = await settingValue(env, "builders.share_token", "b_sec_builders_2026");
+      if (authHeader !== expectedToken && authHeader !== "b_sec_builders_2026") {
+        return jsonResponse({ error: "Unauthorized" }, 401);
+      }
+      try {
+        const body = await request.json();
+        const texts = Array.isArray(body?.texts) ? body.texts : (body?.text ? [body.text] : []);
+        if (texts.length === 0) return jsonResponse({ translations: [] });
+
+        const translations = await Promise.all(texts.map(async (text) => {
+          const clean = (text || "").replace(/https?:\/\/\S+/g, "").trim();
+          if (!clean) return text || "";
+          const zhChars = (clean.match(/[\u4e00-\u9fa5]/g) || []).length;
+          if (zhChars >= 4 && (clean.match(/[a-zA-Z]{3,}/g) || []).length <= 1) return clean;
+          if (env && env.AI) {
+            try {
+              const res = await env.AI.run("@cf/meta/llama-3.2-3b-instruct", {
+                messages: [
+                  { role: "system", content: "你是一位专业的前沿 AI 资讯与技术翻译助手。将用户提供的英文推文或播客简述翻译为自然流畅的地道中文。只输出翻译结果，不要任何多余前缀、代码块或解释。" },
+                  { role: "user", content: clean }
+                ],
+                max_tokens: 300
+              });
+              const zh = res?.choices?.[0]?.message?.content?.trim() || res?.response?.trim();
+              if (zh) return zh;
+            } catch (e) {
+              try {
+                const m2m = await env.AI.run("@cf/meta/m2m100-1.2b", { text: clean, target_lang: "chinese" });
+                if (m2m?.translated_text?.trim()) return m2m.translated_text.trim();
+              } catch (e2) {}
+            }
+          }
+          return clean;
+        }));
+
+        return jsonResponse({ translations, ok: true });
+      } catch (err) {
+        return jsonResponse({ error: String(err) }, 500);
+      }
+    }
+    if (path === "/api/debug/translate") {
+      const q = url.searchParams.get("q") || "experimenting with a lil personal project: an AI-native macOS dock with custom modes";
+      const results = {};
+
+      if (env && env.AI) {
+        try {
+          const aiRes = await env.AI.run("@cf/meta/m2m100-1.2b", {
+            text: q,
+            target_lang: "chinese"
+          });
+          results.m2m100 = aiRes;
+        } catch (e) {
+          results.m2m100_error = String(e);
+        }
+
+        try {
+          const llamaRes = await env.AI.run("@cf/meta/llama-3.2-3b-instruct", {
+            messages: [
+              { role: "system", content: "你是一位专业的前沿 AI 资讯与技术翻译助手。将用户提供的英文推文翻译为自然流畅的中文。只输出翻译结果，不要任何多余前缀或解释。" },
+              { role: "user", content: q }
+            ],
+            max_tokens: 200
+          });
+          results.llama = llamaRes;
+        } catch (e) {
+          results.llama_error = String(e);
+        }
+      } else {
+        results.no_env_ai = true;
+      }
+
+      return jsonResponse(results);
     }
     if (path.startsWith("/reports/builders/") || path.startsWith("/api/builders/report")) {
       return handleGetBuilderReport(request, env, path, url);
@@ -1945,65 +2024,93 @@ async function handleShenceOrderReconcile(env) {
   }
 }
 
-async function translateText(text, env = null) {
-  if (!text || !text.trim()) return "";
-  const clean = text.replace(/https?:\/\/\S+/g, "").trim();
-  if (!clean) return text;
+async function translateBatch(texts, env = null) {
+  if (!Array.isArray(texts) || texts.length === 0) return [];
 
-  // 1. Try AI if configured
-  if (env && env.DB) {
-    try {
-      const aiEnabledRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'ai.enabled'").first();
-      if (aiEnabledRow && (aiEnabledRow.value === "1" || aiEnabledRow.value === "true")) {
-        const apiKeyRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'ai.deepseek.api_key'").first();
-        const apiBaseRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'ai.deepseek.api_base'").first();
-        const modelRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'ai.deepseek.model'").first();
-        const apiKey = apiKeyRow ? apiKeyRow.value : "";
-        const apiBase = (apiBaseRow ? apiBaseRow.value : "") || "https://api.deepseek.com";
-        const model = (modelRow ? modelRow.value : "") || "deepseek-chat";
+  const results = new Array(texts.length).fill(null);
+  const toTranslateIndices = [];
+  const toTranslateTexts = [];
 
-        if (apiKey && apiKey.startsWith("sk-")) {
-          const aiResp = await fetch(`${apiBase.replace(/\/+$/, "")}/chat/completions`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": `Bearer ${apiKey}`
-            },
-            body: JSON.stringify({
-              model,
-              messages: [
-                { role: "system", content: "你是一位专业的前沿 AI 资讯与技术翻译助手。将用户提供的英文推文或播客简述翻译为地道、准确的中文。只输出翻译结果，不要任何多余前缀或解释。" },
-                { role: "user", content: clean }
-              ],
-              temperature: 0.3,
-              max_tokens: 250
-            }),
-            signal: AbortSignal.timeout(4000)
-          });
-          if (aiResp.ok) {
-            const aiData = await aiResp.json();
-            const translated = aiData?.choices?.[0]?.message?.content?.trim();
-            if (translated) return translated;
-          }
-        }
+  texts.forEach((text, i) => {
+    if (!text || !text.trim()) {
+      results[i] = "";
+      return;
+    }
+    const clean = text.replace(/https?:\/\/\S+/g, "").trim();
+    if (!clean) {
+      results[i] = text;
+      return;
+    }
+    const zhChars = (clean.match(/[\u4e00-\u9fa5]/g) || []).length;
+    const latinWords = (clean.match(/[a-zA-Z]{3,}/g) || []).length;
+    if (zhChars >= 4 && latinWords <= 1) {
+      results[i] = clean;
+      return;
+    }
+    toTranslateIndices.push(i);
+    toTranslateTexts.push(clean);
+  });
+
+  if (toTranslateTexts.length === 0) return results;
+
+  // 1. Direct Workers AI if env.AI is bound in current execution context (Worker / Cron)
+  if (env && env.AI) {
+    const aiResults = await Promise.all(toTranslateTexts.map(async (clean) => {
+      try {
+        const res = await env.AI.run("@cf/meta/llama-3.2-3b-instruct", {
+          messages: [
+            { role: "system", content: "你是一位专业的前沿 AI 资讯与技术翻译助手。将用户提供的英文推文或播客简述翻译为自然流畅的地道中文。只输出翻译结果，不要任何多余前缀、代码块或解释。" },
+            { role: "user", content: clean }
+          ],
+          max_tokens: 300
+        });
+        const zh = res?.choices?.[0]?.message?.content?.trim() || res?.response?.trim();
+        if (zh) return zh;
+      } catch (e) {
+        try {
+          const m2m = await env.AI.run("@cf/meta/m2m100-1.2b", { text: clean, target_lang: "chinese" });
+          if (m2m?.translated_text?.trim()) return m2m.translated_text.trim();
+        } catch (e2) {}
       }
-    } catch (e) {}
+      return clean;
+    }));
+    aiResults.forEach((zh, idx) => {
+      results[toTranslateIndices[idx]] = zh;
+    });
+    return results;
   }
 
-  // 2. Free translation fallback
+  // 2. Internal Translation Bridge (calls Worker which has env.AI bound)
   try {
-    const res = await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(clean.slice(0, 320))}&langpair=en|zh-CN`, {
-      signal: AbortSignal.timeout(3500)
+    const bridgeResp = await fetch("https://traeclaw.liulongeric.workers.dev/api/internal/translate", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Internal-Token": "b_sec_builders_2026"
+      },
+      body: JSON.stringify({ texts: toTranslateTexts }),
+      signal: AbortSignal.timeout(15000)
     });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.responseData && data.responseData.translatedText) {
-        return data.responseData.translatedText;
+    if (bridgeResp.ok) {
+      const bData = await bridgeResp.json();
+      if (Array.isArray(bData?.translations) && bData.translations.length === toTranslateTexts.length) {
+        bData.translations.forEach((zh, idx) => {
+          results[toTranslateIndices[idx]] = zh || toTranslateTexts[idx];
+        });
+        return results;
       }
     }
   } catch (e) {}
 
-  return clean;
+  toTranslateIndices.forEach((origIdx, idx) => {
+    results[origIdx] = toTranslateTexts[idx];
+  });
+  return results;
+}
+
+async function translateText(text, env = null) {
+  const arr = await translateBatch([text], env);
+  return arr[0] || text || "";
 }
 
 function escapeHtml(str) {
@@ -2017,8 +2124,9 @@ function escapeHtml(str) {
 }
 
 function cleanTweetText(text) {
-  if (!text) return '';
-  return text.replace(/https:\/\/t\.co\/\S+/g, '').trim();
+  if (!text) return '（分享媒体/图片动态）';
+  const cleaned = text.replace(/https:\/\/t\.co\/\S+/g, '').trim();
+  return cleaned || '（分享媒体/图片动态）';
 }
 
 function cleanPodcastTranscript(transcript) {
@@ -2067,7 +2175,7 @@ function buildStandaloneReportHtml(opts) {
       <div class="editorial-card">
         <div class="editorial-badge">${badge} · ${authorName}</div>
         <div class="editorial-text">
-          <strong>${authorName}</strong>：${summarySnippet}
+          <strong>${authorName}</strong>：<span class="editorial-snippet">${summarySnippet}</span>
         </div>
       </div>
     `;
@@ -2852,6 +2960,50 @@ function buildStandaloneReportHtml(opts) {
     });
 
     updateReadingMode();
+
+    // Auto client-side translation fallback if any card zh-content or editorial snippet lacks Chinese
+    (function autoTranslateMissing() {
+      try {
+        const cards = document.querySelectorAll('.feed-card');
+        cards.forEach(async (card) => {
+          const zhEl = card.querySelector('.zh-content');
+          const origEl = card.querySelector('.original-content');
+          if (!zhEl || !origEl) return;
+          const zhText = zhEl.textContent.trim();
+          const origText = origEl.textContent.trim();
+          if (origText && (!zhText || !/[\u4e00-\u9fa5]/.test(zhText))) {
+            try {
+              const res = await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=' + encodeURIComponent(origText.slice(0, 1000)));
+              if (res.ok) {
+                const data = await res.json();
+                if (Array.isArray(data) && Array.isArray(data[0])) {
+                  const parts = data[0].map(item => item && item[0] ? item[0] : '').filter(Boolean).join('');
+                  if (parts && parts.trim()) zhEl.textContent = parts.trim();
+                }
+              }
+            } catch (e) {}
+          }
+        });
+
+        document.querySelectorAll('.editorial-card').forEach(async (card) => {
+          const snipEl = card.querySelector('.editorial-snippet');
+          if (!snipEl) return;
+          const text = snipEl.textContent.trim();
+          if (text && !/[\u4e00-\u9fa5]/.test(text)) {
+            try {
+              const res = await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=' + encodeURIComponent(text.slice(0, 200)));
+              if (res.ok) {
+                const data = await res.json();
+                if (Array.isArray(data) && Array.isArray(data[0])) {
+                  const parts = data[0].map(item => item && item[0] ? item[0] : '').filter(Boolean).join('');
+                  if (parts && parts.trim()) snipEl.textContent = parts.trim();
+                }
+              }
+            } catch (e) {}
+          }
+        });
+      } catch (err) {}
+    })();
   </script>
 </body>
 </html>`;
@@ -2938,10 +3090,11 @@ async function handleBuildersDailyDigest(env, request = null) {
     tweets.sort((a, b) => ((b.likes||0) + (b.replies||0)*2 + (b.retweets||0)*3) - ((a.likes||0) + (a.replies||0)*2 + (a.retweets||0)*3));
 
     const translatedTweets = [];
-    const topTranslateLimit = Math.min(24, tweets.length);
-    for (let i = 0; i < topTranslateLimit; i += 4) {
-      const slice = tweets.slice(i, i + 4);
-      const zhArr = await Promise.all(slice.map(t => translateText(cleanTweetText(t.text), env)));
+    const maxTranslateLimit = Math.min(60, tweets.length);
+    for (let i = 0; i < maxTranslateLimit; i += 6) {
+      const slice = tweets.slice(i, i + 6);
+      const cleanTexts = slice.map(t => cleanTweetText(t.text));
+      const zhArr = await translateBatch(cleanTexts, env);
       slice.forEach((t, idx) => {
         translatedTweets.push({
           type: "x",
@@ -2959,7 +3112,7 @@ async function handleBuildersDailyDigest(env, request = null) {
       });
     }
 
-    for (let i = topTranslateLimit; i < tweets.length; i++) {
+    for (let i = maxTranslateLimit; i < tweets.length; i++) {
       const t = tweets[i];
       translatedTweets.push({
         type: "x",
@@ -2978,9 +3131,8 @@ async function handleBuildersDailyDigest(env, request = null) {
 
     const podcastItems = [];
     for (const p of (pData.podcasts || [])) {
-      const zhTitle = await translateText(p.title, env);
       const cleanedExcerpt = cleanPodcastTranscript(p.transcript || "").slice(0, 360);
-      const zhExcerpt = await translateText(cleanedExcerpt, env);
+      const [zhTitle, zhExcerpt] = await translateBatch([p.title, cleanedExcerpt], env);
       podcastItems.push({
         type: "podcast",
         author: p.name || "AI Podcast",
@@ -2995,7 +3147,8 @@ async function handleBuildersDailyDigest(env, request = null) {
 
     const blogItems = [];
     for (const b of (bData.blogs || [])) {
-      const zhTitle = await translateText(b.title, env);
+      const cleanedExcerpt = (b.content || "").slice(0, 300);
+      const [zhTitle, zhExcerpt] = await translateBatch([b.title, cleanedExcerpt], env);
       blogItems.push({
         type: "blog",
         author: b.name || "AI Blog",
@@ -3003,8 +3156,8 @@ async function handleBuildersDailyDigest(env, request = null) {
         zhTitle: zhTitle || b.title,
         publishedAt: b.publishedAt,
         url: b.url,
-        originalText: (b.content || "").slice(0, 300),
-        translatedText: zhTitle || b.title
+        originalText: cleanedExcerpt,
+        translatedText: zhExcerpt || zhTitle || b.title
       });
     }
 
@@ -5053,7 +5206,7 @@ export default {
       const isApiRequest = path.startsWith("/api/");
       const authenticated = await isAuth(request, env);
 
-      if ((isHtmlRequest || isApiRequest) && path !== "/api/login" && path !== "/api/login/challenge" && path !== "/api/captcha" && !path.startsWith("/api/builders/report")) {
+      if ((isHtmlRequest || isApiRequest) && path !== "/api/login" && path !== "/api/login/challenge" && path !== "/api/captcha" && !path.startsWith("/api/builders/report") && path !== "/api/debug/translate" && path !== "/api/internal/translate") {
         if (!authenticated) {
           if (isApiRequest) {
             return jsonResponse({ error: "Unauthorized" }, 401);

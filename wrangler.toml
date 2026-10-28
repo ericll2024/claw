@@ -1,0 +1,15 @@
+name = "traeclaw"
+main = "worker/index.js"
+compatibility_date = "2024-01-01"
+workers_dev = true
+
+[ai]
+binding = "AI"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "traeclaw-db"
+database_id = "160bba08-87b7-4b65-a2b1-8760d3464e34"
+
+[triggers]
+crons = ["*/5 * * * *"]
