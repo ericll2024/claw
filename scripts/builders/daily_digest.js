@@ -419,7 +419,7 @@ function buildStandaloneReportHtml(opts) {
         <select class="archive-select" onchange="if(this.value) location.href=this.value">
           <option value="">📅 历史归档</option>
           ${pastDates.map(p => `
-            <option value="${baseUrl}/reports/builders/${p.date}.html?token=${shareToken}" ${p.date === dateStr ? "selected" : ""}>
+            <option value="${baseUrl}/reports/builders/${p.date}.html?token=${encodeURIComponent(p.token || shareToken)}" ${p.date === dateStr ? "selected" : ""}>
               ${p.date} ${p.date === dateStr ? "(今日)" : ""}
             </option>
           `).join("")}

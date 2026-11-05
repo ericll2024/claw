@@ -3278,17 +3278,41 @@ async function handleGetBuilderReport(request, env, path, url) {
   }
 
   // STRICT SERVER-LEVEL TOKEN VERIFICATION:
-  // 1. Session-authenticated user in TraeClaw dashboard (cookie/bearer token) is granted access.
-  // 2. Direct external visitor MUST provide ?token= strictly matching the report's stored random token in D1.
-  const authenticated = await isAuth(request, env);
+  // Direct report access MUST provide ?token= strictly matching the report's stored random token in D1.
   const tokenQuery = (url.searchParams.get("token") || "").trim();
   const tokenMatches = Boolean(tokenQuery && reportRow.token && tokenQuery === reportRow.token);
 
-  if (!authenticated && !tokenMatches) {
-    return new Response("401 Unauthorized: Valid random report token required.", {
+  if (!tokenMatches) {
+    const unauthHtml = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>401 专属授权保护 - AI Builders 资讯</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #090d16; color: #f8fafc; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
+    .card { background: #111827; border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 16px; padding: 40px 28px; max-width: 440px; text-align: center; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.6); }
+    .icon { font-size: 48px; margin-bottom: 16px; }
+    h1 { font-size: 20px; font-weight: 700; margin: 0 0 12px; color: #fff; }
+    p { font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0 0 24px; }
+    .badge { display: inline-block; background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 6px; margin-bottom: 16px; }
+    a { display: inline-block; background: #2563eb; color: #fff; padding: 10px 20px; border-radius: 8px; text-decoration: none; font-size: 14px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🔒</div>
+    <div class="badge">401 专属授权保护</div>
+    <h1>需要专属授权 Token</h1>
+    <p>访问该报告需要提供有效的专属授权 Token。<br><br>Token 缺失或校验失败，请使用 Telegram 每日推送中的专属授权链接或在控制台运行结果中打开。</p>
+    <a href="/">返回控制台</a>
+  </div>
+</body>
+</html>`;
+    return new Response(unauthHtml, {
       status: 401,
       headers: {
-        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store, no-cache, must-revalidate"
       }
     });
