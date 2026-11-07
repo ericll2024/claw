@@ -55,6 +55,41 @@ def main():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
+    cur.executescript('''
+        CREATE TABLE IF NOT EXISTS dlt_plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            draw_num TEXT NOT NULL,
+            plan_time TEXT NOT NULL,
+            budget REAL,
+            strategy_model TEXT,
+            front_core TEXT,
+            front_secondary TEXT,
+            back_core TEXT,
+            main_ticket_type TEXT,
+            main_front TEXT,
+            main_back TEXT,
+            singles_count INTEGER,
+            singles_detail TEXT,
+            logic_text TEXT,
+            version TEXT
+        );
+        CREATE TABLE IF NOT EXISTS dlt_tickets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_id INTEGER,
+            draw_num TEXT,
+            ticket_type TEXT,
+            ticket_label TEXT,
+            front_1 TEXT,
+            front_2 TEXT,
+            front_3 TEXT,
+            front_4 TEXT,
+            front_5 TEXT,
+            back_1 TEXT,
+            back_2 TEXT,
+            is_additional INTEGER DEFAULT 0,
+            cost REAL DEFAULT 2
+        );
+    ''')
 
     single_tickets = load_ticket_defs(args.singles_file)
     singles_detail = json.dumps(single_tickets, ensure_ascii=False) if single_tickets else ''

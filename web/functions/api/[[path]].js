@@ -3555,22 +3555,28 @@ async function handleRunTask(taskId, request, env, triggerType = "manual") {
 }
 
 async function handleDLTRecommend(env) {
-  let lastDrawNum = "26095";
+  let lastDrawNum = "26126";
+  let history = [];
   if (env.DB) {
     try {
-      const row = await env.DB.prepare("SELECT draw_num FROM dlt_results ORDER BY draw_num DESC LIMIT 1").first();
-      if (row && row.draw_num) lastDrawNum = row.draw_num;
+      const rows = await env.DB.prepare(
+        "SELECT draw_num, front_1, front_2, front_3, front_4, front_5, back_1, back_2 FROM dlt_results ORDER BY draw_num DESC LIMIT 200"
+      ).all();
+      if (rows && rows.results && rows.results.length > 0) {
+        lastDrawNum = String(rows.results[0].draw_num);
+        history = rows.results.slice().reverse().map(r => ({
+          issue: String(r.draw_num),
+          front: [Number(r.front_1), Number(r.front_2), Number(r.front_3), Number(r.front_4), Number(r.front_5)].sort((a, b) => a - b),
+          back: [Number(r.back_1), Number(r.back_2)].sort((a, b) => a - b)
+        }));
+      }
     } catch (_) {}
   }
 
   // Infer next draw
   let year = parseInt(lastDrawNum.slice(0, 2), 10) || 26;
-  let seq = parseInt(lastDrawNum.slice(2), 10) || 95;
+  let seq = parseInt(lastDrawNum.slice(2), 10) || 126;
   let nextDraw = seq >= 155 ? `${String(year + 1).padStart(2, "0")}001` : `${String(year).padStart(2, "0")}${String(seq + 1).padStart(3, "0")}`;
-
-  // Candidate pools
-  const frontPool = [8, 11, 12, 13, 18, 19, 20, 21, 22, 23, 24, 25, 28, 29, 30];
-  const backPool = [3, 8, 11, 12];
 
   function getCombinations(arr, k) {
     const res = [];
@@ -3589,74 +3595,304 @@ async function handleDLTRecommend(env) {
     return res;
   }
 
-  const frontCombos = getCombinations(frontPool, 5);
-  const scoredCandidates = [];
-  for (const combo of frontCombos) {
-    const total = combo.reduce((a, b) => a + b, 0);
-    if (total < 70 || total > 120) continue;
-    const oddCount = combo.filter(n => n % 2 !== 0).length;
-    if (oddCount !== 2 && oddCount !== 3) continue;
+  const nWin = history.length;
+  const last1F = new Set(nWin >= 1 ? history[nWin - 1].front : [12, 13, 19, 22, 29]);
+  const last2F = new Set(nWin >= 2 ? history[nWin - 2].front : []);
+  const last1B = new Set(nWin >= 1 ? history[nWin - 1].back : [3, 8]);
 
-    let hasConsecutive = false;
-    for (let i = 0; i < combo.length - 1; i++) {
-      if (combo[i + 1] - combo[i] === 1) {
-        hasConsecutive = true;
-        break;
-      }
-    }
-    if (!hasConsecutive) continue;
-
-    const diffs = new Set();
-    for (let i = 0; i < combo.length; i++) {
-      for (let j = i + 1; j < combo.length; j++) {
-        diffs.add(combo[j] - combo[i]);
-      }
-    }
-    const ac = diffs.size - (combo.length - 1);
-    if (ac !== 4 && ac !== 5 && ac !== 6) continue;
-
-    let score = 0;
-    if (total >= 80 && total <= 110) score += 3;
-    if (ac === 4 || ac === 5 || ac === 6) score += 2;
-    score += 1;
-    score += combo.filter(n => n >= 12 && n <= 29).length;
-
-    scoredCandidates.push({ front: combo, total, score });
+  const f6 = {}, f15 = {}, f35 = {}, f90 = {}, expF = {}, omF = {}, trans1 = {}, trans2 = {}, knnF = {};
+  for (let i = 1; i <= 35; i++) {
+    f6[i] = 0; f15[i] = 0; f35[i] = 0; f90[i] = 0;
+    expF[i] = 0; omF[i] = 0; trans1[i] = 0; trans2[i] = 0; knnF[i] = 0;
   }
+  const knnB = {};
+  for (let b = 1; b <= 12; b++) knnB[b] = 0;
 
-  scoredCandidates.sort((a, b) => b.score - a.score || Math.abs(95 - a.total) - Math.abs(95 - b.total));
-
-  const bestCombo = scoredCandidates[0] ? scoredCandidates[0].front.map(n => String(n).padStart(2, "0")) : ["12", "13", "19", "22", "29"];
-  const baseFront = bestCombo;
-  const baseBack = ["03", "08"];
-
-  const frontFreq = {};
-  for (const item of scoredCandidates.slice(0, 100)) {
-    for (const n of item.front) {
-      const s = String(n).padStart(2, "0");
-      frontFreq[s] = (frontFreq[s] || 0) + 1;
+  // 1. Multi-horizon frequencies & exponential decay
+  for (let idx = 0; idx < nWin; idx++) {
+    const d = history[nWin - 1 - idx];
+    const w = Math.exp(-0.045 * idx);
+    for (const r of d.front) {
+      if (r >= 1 && r <= 35) {
+        expF[r] += w;
+        if (idx < 6) f6[r]++;
+        if (idx < 15) f15[r]++;
+        if (idx < 35) f35[r]++;
+        if (idx < 90) f90[r]++;
+      }
     }
   }
 
-  const remaining = frontPool
-    .map(n => String(n).padStart(2, "0"))
-    .filter(n => !baseFront.includes(n))
-    .sort((a, b) => (frontFreq[b] || 0) - (frontFreq[a] || 0) || a.localeCompare(b));
+  // 2. Omission Hazard Calculation
+  for (let n = 1; n <= 35; n++) {
+    let gap = 0;
+    for (let idx = nWin - 1; idx >= 0; idx--) {
+      if (history[idx].front.includes(n)) break;
+      gap++;
+    }
+    omF[n] = gap;
+  }
 
-  const front8 = [...baseFront, ...remaining.slice(0, 3)].sort((a, b) => Number(a) - Number(b));
-  const front10 = [...baseFront, ...remaining.slice(0, 5)].sort((a, b) => Number(a) - Number(b));
-  const front11 = [...baseFront, ...remaining.slice(0, 6)].sort((a, b) => Number(a) - Number(b));
+  // 3. Markov Conditional Transitions & Pairwise Co-occurrence
+  const coF = {};
+  for (let idx = 0; idx < nWin - 1; idx++) {
+    const curF = history[idx].front;
+    const nxtF = history[idx + 1].front;
+    const ov1 = curF.filter(x => last1F.has(x)).length;
+    if (ov1 > 0) {
+      const rw = 0.5 + 0.5 * (idx / nWin);
+      for (const nf of nxtF) trans1[nf] = (trans1[nf] || 0) + ov1 * rw;
+    }
+    if (idx < nWin - 2) {
+      const ov2 = curF.filter(x => last2F.has(x)).length;
+      if (ov2 > 0) {
+        for (const nf of history[idx + 2].front) trans2[nf] = (trans2[nf] || 0) + ov2 * 0.5;
+      }
+    }
+  }
+  const recent80 = history.slice(-80);
+  for (const d of recent80) {
+    for (let i = 0; i < d.front.length; i++) {
+      for (let j = i + 1; j < d.front.length; j++) {
+        const key = `${d.front[i]}_${d.front[j]}`;
+        coF[key] = (coF[key] || 0) + 1;
+      }
+    }
+  }
+
+  // 4. K-Nearest Historical Analog Pattern Matching
+  if (nWin >= 30) {
+    const sims = [];
+    for (let idx = 1; idx < nWin - 1; idx++) {
+      const ov1 = history[idx].front.filter(x => last1F.has(x)).length;
+      const ov2 = history[idx - 1].front.filter(x => last2F.has(x)).length;
+      const bOv = history[idx].back.filter(x => last1B.has(x)).length;
+      const sim = ov1 * 2.2 + ov2 * 1.1 + bOv * 1.2;
+      if (sim >= 2.2) sims.push({ sim, nxt: history[idx + 1] });
+    }
+    sims.sort((a, b) => b.sim - a.sim);
+    for (const item of sims.slice(0, 24)) {
+      for (const r of item.nxt.front) knnF[r] = (knnF[r] || 0) + item.sim * 0.35;
+      for (const b of item.nxt.back) knnB[b] = (knnB[b] || 0) + item.sim * 0.45;
+    }
+  }
+
+  const maxT1 = Math.max(1, ...Object.values(trans1));
+  const maxT2 = Math.max(1, ...Object.values(trans2));
+  const maxExp = Math.max(1, ...Object.values(expF));
+  const maxKnn = Math.max(1, ...Object.values(knnF));
+  const tailFreq = {};
+  for (const d of history.slice(-10)) {
+    for (const r of d.front) {
+      const t = r % 10;
+      tailFreq[t] = (tailFreq[t] || 0) + 1;
+    }
+  }
+
+  const frontScores = {};
+  for (let n = 1; n <= 35; n++) {
+    let s = 0;
+    s += (expF[n] / maxExp) * 3.2;
+    s += (f15[n] / 15.0) * 2.4;
+    s += (f35[n] / 35.0) * 2.0;
+    s += (f90[n] / 90.0) * 1.2;
+    s += (trans1[n] / maxT1) * 2.5;
+    s += (trans2[n] / maxT2) * 1.0;
+    s += (knnF[n] / maxKnn) * 1.8;
+
+    const om = omF[n];
+    if (om >= 4 && om <= 8) s += 1.15;
+    else if (om >= 9 && om <= 13) s += 0.70;
+    else if (om >= 14 && om <= 20) s += 0.85;
+    else if (om >= 21) s += 0.35;
+    else if (om === 1) s += 0.55;
+    else if (om === 0) s += f6[n] <= 2 ? 0.40 : -0.45;
+
+    if (last1F.has(n - 1) || last1F.has(n + 1)) s += 0.75;
+    if ((last1F.has(n - 1) && last2F.has(n - 2)) || (last1F.has(n + 1) && last2F.has(n + 2))) s += 0.65;
+    if ((tailFreq[n % 10] || 0) >= 3) s += 0.25;
+    if (n >= 12 && n <= 29) s += 0.35;
+    frontScores[n] = s;
+  }
+
+  // Zone-balanced seed pool (1-12, 13-24, 25-35)
+  const rangeArr = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+  const z1 = rangeArr(1, 12).sort((a, b) => frontScores[b] - frontScores[a] || a - b);
+  const z2 = rangeArr(13, 24).sort((a, b) => frontScores[b] - frontScores[a] || a - b);
+  const z3 = rangeArr(25, 35).sort((a, b) => frontScores[b] - frontScores[a] || a - b);
+
+  const seedSet = new Set([...z1.slice(0, 4), ...z2.slice(0, 4), ...z3.slice(0, 4)]);
+  const allFrontSorted = rangeArr(1, 35).sort((a, b) => frontScores[b] - frontScores[a] || a - b);
+  for (const n of allFrontSorted) {
+    if (seedSet.size >= 15) break;
+    seedSet.add(n);
+  }
+  const candidatePool = Array.from(seedSet).sort((a, b) => frontScores[b] - frontScores[a] || a - b);
+  const top13 = candidatePool.slice(0, 13);
+
+  let bestF8 = null;
+  let bestF8Score = -1e9;
+  for (const f8c of getCombinations(top13, 8)) {
+    const zCnt = [
+      f8c.filter(x => x >= 1 && x <= 12).length,
+      f8c.filter(x => x >= 13 && x <= 24).length,
+      f8c.filter(x => x >= 25 && x <= 35).length
+    ];
+    if (Math.min(...zCnt) < 1 || Math.max(...zCnt) > 4) continue;
+    const oddCnt = f8c.filter(x => x % 2 === 1).length;
+    if (oddCnt < 2 || oddCnt > 6) continue;
+    const fSum = f8c.reduce((a, b) => a + b, 0);
+    if (fSum < 95 || fSum > 195) continue;
+
+    let sc = f8c.reduce((acc, x) => acc + frontScores[x], 0);
+    const sf8 = [...f8c].sort((a, b) => a - b);
+    for (let i = 0; i < sf8.length; i++) {
+      for (let j = i + 1; j < sf8.length; j++) {
+        sc += (coF[`${sf8[i]}_${sf8[j]}`] || 0) * 0.08;
+      }
+    }
+    let consec = 0;
+    for (let i = 0; i < 7; i++) if (sf8[i + 1] - sf8[i] === 1) consec++;
+    if (consec >= 1 && consec <= 2) sc += 0.80;
+
+    const tails = {};
+    for (const x of sf8) tails[x % 10] = (tails[x % 10] || 0) + 1;
+    const sameTails = Object.values(tails).filter(v => v >= 2).length;
+    if (sameTails >= 1 && sameTails <= 3) sc += 0.60;
+
+    const rep = sf8.filter(x => last1F.has(x)).length;
+    if (rep >= 1 && rep <= 2) sc += 0.70;
+    else if (rep >= 4) sc -= 1.2;
+
+    const roads = [0, 1, 2].map(r => sf8.filter(x => x % 3 === r).length);
+    if (Math.min(...roads) >= 2) sc += 0.50;
+
+    if (sc > bestF8Score) {
+      bestF8Score = sc;
+      bestF8 = sf8;
+    }
+  }
+  if (!bestF8) bestF8 = candidatePool.slice(0, 8).sort((a, b) => a - b);
+
+  const remFront = allFrontSorted.filter(x => !bestF8.includes(x));
+  function rankExpandFront(currSet, remList) {
+    let bestN = remList[0];
+    let bestSc = -1e9;
+    const zCnt = [
+      currSet.filter(x => x >= 1 && x <= 12).length,
+      currSet.filter(x => x >= 13 && x <= 24).length,
+      currSet.filter(x => x >= 25 && x <= 35).length
+    ];
+    const minZ = zCnt.indexOf(Math.min(...zCnt));
+    for (const n of remList.slice(0, 10)) {
+      let sc = frontScores[n];
+      for (const c of currSet) {
+        const k = `${Math.min(n, c)}_${Math.max(n, c)}`;
+        sc += (coF[k] || 0) * 0.06;
+      }
+      const nZ = n <= 12 ? 0 : (n <= 24 ? 1 : 2);
+      if (nZ === minZ) sc += 0.45;
+      if (sc > bestSc) {
+        bestSc = sc;
+        bestN = n;
+      }
+    }
+    return bestN;
+  }
+
+  const f8Nums = [...bestF8];
+  const n9 = rankExpandFront(f8Nums, remFront);
+  const f9Nums = [...f8Nums, n9].sort((a, b) => a - b);
+  remFront.splice(remFront.indexOf(n9), 1);
+  const n10 = rankExpandFront(f9Nums, remFront);
+  const f10Nums = [...f9Nums, n10].sort((a, b) => a - b);
+  remFront.splice(remFront.indexOf(n10), 1);
+  const n11 = rankExpandFront(f10Nums, remFront);
+  const f11Nums = [...f10Nums, n11].sort((a, b) => a - b);
+
+  // 5. Back Zone (1..12, pick 2) Multi-Factor Scoring
+  const omB = {}, bf10 = {}, bf25 = {}, bf60 = {}, bTrans = {}, bPair = {};
+  for (let b = 1; b <= 12; b++) {
+    let gap = 0;
+    for (let idx = nWin - 1; idx >= 0; idx--) {
+      if (history[idx].back.includes(b)) break;
+      gap++;
+    }
+    omB[b] = gap;
+    bf10[b] = 0; bf25[b] = 0; bf60[b] = 0; bTrans[b] = 0;
+  }
+  for (let idx = 0; idx < nWin; idx++) {
+    const d = history[nWin - 1 - idx];
+    for (const b of d.back) {
+      if (idx < 10) bf10[b] = (bf10[b] || 0) + 1;
+      if (idx < 25) bf25[b] = (bf25[b] || 0) + 1;
+      if (idx < 60) bf60[b] = (bf60[b] || 0) + 1;
+    }
+  }
+  for (let idx = 0; idx < nWin - 1; idx++) {
+    const ov = history[idx].back.filter(x => last1B.has(x)).length;
+    if (ov > 0) {
+      for (const nb of history[idx + 1].back) bTrans[nb] = (bTrans[nb] || 0) + ov;
+    }
+  }
+  for (const d of recent80) {
+    const pk = `${d.back[0]}_${d.back[1]}`;
+    bPair[pk] = (bPair[pk] || 0) + 1;
+  }
+
+  const backScores = {};
+  for (let b = 1; b <= 12; b++) {
+    const om = omB[b];
+    let bs = 0;
+    if (om >= 3 && om <= 7) bs += 1.65;
+    else if (om >= 8 && om <= 13) bs += 1.45;
+    else if (om >= 1 && om <= 2) bs += 0.95;
+    else if (om === 0) bs += bf10[b] <= 2 ? 0.40 : -0.50;
+    else bs += 1.00;
+    bs += bf10[b] * 0.45 + bf25[b] * 0.45 + bf60[b] * 0.25;
+    bs += bTrans[b] * 0.35 + (knnB[b] || 0) * 0.25;
+    if (last1B.has(b - 1) || last1B.has(b + 1)) bs += 0.45;
+    backScores[b] = bs;
+  }
+
+  let bestB2 = [3, 8];
+  let bestB2Score = -1e9;
+  for (const [b1, b2] of getCombinations(rangeArr(1, 12), 2)) {
+    let sc = backScores[b1] + backScores[b2];
+    sc += (bPair[`${b1}_${b2}`] || 0) * 0.25;
+    if ((b1 % 2) !== (b2 % 2)) sc += 0.65;
+    if (b1 <= 6 && b2 >= 7) sc += 0.55;
+    if ((b2 - b1) >= 2 && (b2 - b1) <= 8) sc += 0.35;
+    if (sc > bestB2Score) {
+      bestB2Score = sc;
+      bestB2 = [b1, b2];
+    }
+  }
+
+  const baseFront = [...f8Nums].sort((a, b) => frontScores[b] - frontScores[a]).slice(0, 5).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+  const front8 = f8Nums.map(n => String(n).padStart(2, "0"));
+  const front10 = f10Nums.map(n => String(n).padStart(2, "0"));
+  const front11 = f11Nums.map(n => String(n).padStart(2, "0"));
+  const baseBack = bestB2.sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
 
   const nowStr = new Date().toISOString().replace("T", " ").slice(0, 19);
 
   if (env.DB) {
     try {
-      const singlesDetail = JSON.stringify([{
-        ticket_type: "budget_1000",
-        label: "1000元档",
-        front: front11.join(" "),
-        back: baseBack.join(" ")
-      }]);
+      const singlesDetail = JSON.stringify([
+        {
+          ticket_type: "budget_500",
+          label: "500元档",
+          front: front10.join(" "),
+          back: baseBack.join(" ")
+        },
+        {
+          ticket_type: "budget_1000",
+          label: "1000元档",
+          front: front11.join(" "),
+          back: baseBack.join(" ")
+        }
+      ]);
       await env.DB.prepare(`
         INSERT OR REPLACE INTO dlt_plans (
           draw_num, plan_time, budget, strategy_model,
@@ -3668,17 +3904,17 @@ async function handleDLTRecommend(env) {
         nextDraw,
         nowStr,
         1540.0,
-        "dlt-recommend-budget",
+        "dlt-v6.0-markov-knn",
         baseFront.join(","),
         front11.join(","),
         baseBack.join(","),
         "8+2",
         front8.join(" "),
         baseBack.join(" "),
-        1,
+        2,
         singlesDetail,
-        `前区以核心${baseFront.join(",")}为基础，后区主防${baseBack.join(",")}。通过推荐频率扩展：100元档选8码复式，500元档选10码复式，1000元档选11码复式。`,
-        "v1",
+        `[v6.0多因子模型] 前区融合多周期指数衰减、马尔可夫转移、KNN历史相似形态与同出协同，核心胆码${baseFront.join(",")}；后区结合遗漏回补与奇偶大小均衡主防${baseBack.join(",")}。`,
+        "v6.0",
         nowStr
       ).run();
     } catch (e) {
@@ -3700,53 +3936,156 @@ async function handleDLTRecommend(env) {
 }
 
 async function handleCPPredict(env) {
-  let nextIssue = "2026098";
-  let recentDraws = [];
+  let nextIssue = "2026128";
+  let history = [];
   if (env.DB) {
     try {
       const ssqLatest = await env.DB.prepare("SELECT issue_code, draw_date FROM ssq_draws ORDER BY issue_code DESC LIMIT 1").first();
       if (ssqLatest && ssqLatest.issue_code) {
         nextIssue = String(Number(ssqLatest.issue_code) + 1);
       }
-      const rows = await env.DB.prepare("SELECT red1, red2, red3, red4, red5, red6, blue FROM ssq_draws ORDER BY issue_code DESC LIMIT 50").all();
-      if (rows && rows.results) recentDraws = rows.results;
+      const rows = await env.DB.prepare("SELECT red1, red2, red3, red4, red5, red6, blue FROM ssq_draws ORDER BY issue_code DESC LIMIT 180").all();
+      if (rows && rows.results && rows.results.length > 0) {
+        history = rows.results.slice().reverse().map(d => ({
+          reds: [Number(d.red1), Number(d.red2), Number(d.red3), Number(d.red4), Number(d.red5), Number(d.red6)].sort((a, b) => a - b),
+          blue: Number(d.blue)
+        }));
+      }
     } catch (_) {}
   }
 
-  // Count red frequencies
-  const redCounts = {};
-  for (let i = 1; i <= 33; i++) redCounts[i] = 0;
-  const blueCounts = {};
-  for (let i = 1; i <= 16; i++) blueCounts[i] = 0;
+  const nWin = history.length;
+  const recent65 = history.slice(-65);
+  const short15 = history.slice(-15);
+  const last1 = new Set(nWin >= 1 ? history[nWin - 1].reds : [2, 5, 14, 18, 24, 28]);
+  const lastBlue = nWin >= 1 ? history[nWin - 1].blue : 3;
 
-  for (const d of recentDraws) {
-    if (d.red1) redCounts[d.red1]++;
-    if (d.red2) redCounts[d.red2]++;
-    if (d.red3) redCounts[d.red3]++;
-    if (d.red4) redCounts[d.red4]++;
-    if (d.red5) redCounts[d.red5]++;
-    if (d.red6) redCounts[d.red6]++;
-    if (d.blue) blueCounts[d.blue]++;
+  const rc = {}, sc = {}, om = {}, scores = {};
+  for (let i = 1; i <= 33; i++) {
+    rc[i] = 0; sc[i] = 0; om[i] = 0; scores[i] = 0;
+  }
+  for (const d of recent65) {
+    for (const r of d.reds) if (r >= 1 && r <= 33) rc[r]++;
+  }
+  for (const d of short15) {
+    for (const r of d.reds) if (r >= 1 && r <= 33) sc[r]++;
   }
 
-  // Pick top blue (or fallback 03)
-  const sortedBlues = Object.keys(blueCounts).map(Number).sort((a, b) => blueCounts[b] - blueCounts[a] || a - b);
+  // Pairwise co-occurrence in 65-draw window
+  const co = {};
+  for (const d of recent65) {
+    for (let i = 0; i < d.reds.length; i++) {
+      for (let j = i + 1; j < d.reds.length; j++) {
+        const k = `${d.reds[i]}_${d.reds[j]}`;
+        co[k] = (co[k] || 0) + 1;
+      }
+    }
+  }
+
+  // Omission Hazard Calculation
+  for (let n = 1; n <= 33; n++) {
+    let g = 0;
+    for (let idx = recent65.length - 1; idx >= 0; idx--) {
+      if (recent65[idx].reds.includes(n)) break;
+      g++;
+    }
+    om[n] = g;
+  }
+
+  for (let n = 1; n <= 33; n++) {
+    let s = rc[n] * 1.0 + sc[n] * 0.5;
+    if (om[n] >= 3 && om[n] <= 6) s += 0.80;
+    else if (om[n] === 1) s += 0.48;
+    scores[n] = s;
+  }
+
+  const rangeArr = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+  const z1 = rangeArr(1, 11).sort((a, b) => scores[b] - scores[a] || a - b);
+  const z2 = rangeArr(12, 22).sort((a, b) => scores[b] - scores[a] || a - b);
+  const z3 = rangeArr(23, 33).sort((a, b) => scores[b] - scores[a] || a - b);
+
+  const base6 = [z1[0], z1[1], z2[0], z2[1], z3[0], z3[1]];
+  const rem = rangeArr(1, 33).sort((a, b) => scores[b] - scores[a] || a - b).filter(x => !base6.includes(x));
+
+  const curr = [...base6];
+  for (let step = 0; step < 5; step++) {
+    let bestN = rem[0];
+    let bestVal = -1e9;
+    for (const n of rem.slice(0, 5)) {
+      let val = scores[n];
+      for (const c of curr) {
+        const k = `${Math.min(n, c)}_${Math.max(n, c)}`;
+        val += (co[k] || 0) * 0.15;
+      }
+      if (val > bestVal) {
+        bestVal = val;
+        bestN = n;
+      }
+    }
+    curr.push(bestN);
+    rem.splice(rem.indexOf(bestN), 1);
+  }
+
+  const reds8 = curr.slice(0, 8).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+  const reds9 = curr.slice(0, 9).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+  const reds10 = curr.slice(0, 10).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+  const reds11 = curr.slice(0, 11).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+
+  // Blue Ball Multi-Factor Model (Omission Hazard + Multi-Horizon + Markov Road/Parity + KNN)
+  const blueOm = {}, bf12 = {}, bf32 = {}, bf80 = {}, bTrans = {}, knnB = {};
+  const bRoad = { 0: 0, 1: 0, 2: 0 }, bPar = { 0: 0, 1: 0 };
+  for (let b = 1; b <= 16; b++) {
+    let gap = 0;
+    for (let idx = nWin - 1; idx >= 0; idx--) {
+      if (history[idx].blue === b) break;
+      gap++;
+    }
+    blueOm[b] = gap;
+    bf12[b] = 0; bf32[b] = 0; bf80[b] = 0; bTrans[b] = 0; knnB[b] = 0;
+  }
+  for (let idx = 0; idx < nWin; idx++) {
+    const b = history[nWin - 1 - idx].blue;
+    if (b >= 1 && b <= 16) {
+      if (idx < 12) bf12[b]++;
+      if (idx < 32) bf32[b]++;
+      if (idx < 80) bf80[b]++;
+    }
+  }
+  for (let idx = 1; idx < nWin - 1; idx++) {
+    const cb = history[idx].blue;
+    const nb = history[idx + 1].blue;
+    if (cb === lastBlue) bTrans[nb] = (bTrans[nb] || 0) + 1;
+    if (cb % 3 === lastBlue % 3) bRoad[nb % 3] = (bRoad[nb % 3] || 0) + 1;
+    if (cb % 2 === lastBlue % 2) bPar[nb % 2] = (bPar[nb % 2] || 0) + 1;
+    const ov1 = history[idx].reds.filter(x => last1.has(x)).length;
+    if (ov1 >= 2) knnB[nb] = (knnB[nb] || 0) + ov1;
+  }
+
+  const maxKb = Math.max(1, ...Object.values(knnB));
+  const roadSum = Math.max(1, bRoad[0] + bRoad[1] + bRoad[2]);
+  const parSum = Math.max(1, bPar[0] + bPar[1]);
+  const bScores = {};
+  for (let b = 1; b <= 16; b++) {
+    const omB = blueOm[b];
+    let bs = 0;
+    if (omB >= 5 && omB <= 13) bs += 1.60;
+    else if (omB >= 14 && omB <= 22) bs += 1.85;
+    else if (omB >= 2 && omB <= 4) bs += 1.30;
+    else if (omB >= 23) bs += 1.40;
+    else if (omB === 1) bs += 0.75;
+    else if (omB === 0) bs -= 0.70;
+
+    bs += bf12[b] * 0.45 + bf32[b] * 0.55 + bf80[b] * 0.35;
+    bs += (bTrans[b] || 0) * 0.90;
+    bs += (bRoad[b % 3] / roadSum) * 1.15;
+    bs += (bPar[b % 2] / parSum) * 0.85;
+    bs += ((knnB[b] || 0) / maxKb) * 0.95;
+    if (Math.abs(b - lastBlue) >= 2 && Math.abs(b - lastBlue) <= 9) bs += 0.35;
+    bScores[b] = bs;
+  }
+
+  const sortedBlues = rangeArr(1, 16).sort((a, b) => bScores[b] - bScores[a] || a - b);
   const bestBlue = sortedBlues[0] ? String(sortedBlues[0]).padStart(2, "0") : "03";
-
-  // Pick base red numbers across 3 zones (1-11, 12-22, 23-33)
-  const zone1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].sort((a, b) => redCounts[b] - redCounts[a]);
-  const zone2 = [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22].sort((a, b) => redCounts[b] - redCounts[a]);
-  const zone3 = [23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33].sort((a, b) => redCounts[b] - redCounts[a]);
-
-  // Base 6 core
-  const base6 = [zone1[0], zone1[1], zone2[0], zone2[1], zone3[0], zone3[1]];
-  const allSortedReds = Object.keys(redCounts).map(Number).sort((a, b) => redCounts[b] - redCounts[a] || a - b);
-  const pool = allSortedReds.filter(n => !base6.includes(n));
-
-  const reds8 = [...base6, pool[0], pool[1]].sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
-  const reds9 = [...base6, pool[0], pool[1], pool[2]].sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
-  const reds10 = [...base6, pool[0], pool[1], pool[2], pool[3]].sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
-  const reds11 = [...base6, pool[0], pool[1], pool[2], pool[3], pool[4]].sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
 
   // Save to cp_prediction_plans in D1
   if (env.DB) {
@@ -3771,7 +4110,7 @@ async function handleCPPredict(env) {
             issue_code, strategy_version, plan_type, bet_type, budget, ticket_count,
             bet_count, cost, blues, summary_json, status, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'predicted', datetime('now'), datetime('now'))
-        `).bind(nextIssue, "cp-v5.4", p.type, `${p.count}红+1蓝复式`, p.cost, 1, p.cost / 2, p.cost, bestBlue, summaryJson).run();
+        `).bind(nextIssue, "cp-v6.0", p.type, `${p.count}红+1蓝复式`, p.cost, 1, p.cost / 2, p.cost, bestBlue, summaryJson).run();
       }
     } catch (_) {}
   }
@@ -4028,8 +4367,22 @@ async function handleDLTCheckResult(env) {
     if (plan.singles_detail) {
       try {
         const singles = JSON.parse(plan.singles_detail);
-        if (singles[0] && singles[0].front) front11 = singles[0].front.split(" ");
+        if (Array.isArray(singles)) {
+          for (const item of singles) {
+            if (item && item.front) {
+              const parts = item.front.split(" ");
+              if (parts.length === 10 || item.budget === 500) front10 = parts;
+              else if (parts.length === 11 || item.budget === 1000) front11 = parts;
+            }
+          }
+          if (singles.length === 1 && singles[0] && singles[0].front) {
+            front11 = singles[0].front.split(" ");
+            front10 = front11.slice(0, 10);
+          }
+        }
       } catch (_) {}
+    } else if (front11.length >= 10) {
+      front10 = front11.slice(0, 10);
     }
   }
 
@@ -4755,7 +5108,7 @@ async function handleGetSSQOmission(url, env) {
   let rows = [];
   if (env.DB) {
     try {
-      const res = await env.DB.prepare("SELECT issue_code, red1, red2, red3, red4, red5, red6, blue FROM ssq_draws ORDER BY issue_code ASC LIMIT ?").bind(limit).all();
+      const res = await env.DB.prepare("SELECT * FROM (SELECT issue_code, red1, red2, red3, red4, red5, red6, blue FROM ssq_draws ORDER BY issue_code DESC LIMIT ?) ORDER BY issue_code ASC").bind(limit).all();
       if (res && res.results) rows = res.results;
     } catch(e) {}
   }
@@ -4964,7 +5317,7 @@ async function handleGetDLTOmission(url, env) {
   let rows = [];
   if (env.DB) {
     try {
-      const res = await env.DB.prepare("SELECT draw_num, front_1, front_2, front_3, front_4, front_5, back_1, back_2 FROM dlt_results ORDER BY draw_num ASC LIMIT ?").bind(limit).all();
+      const res = await env.DB.prepare("SELECT * FROM (SELECT draw_num, front_1, front_2, front_3, front_4, front_5, back_1, back_2 FROM dlt_results ORDER BY draw_num DESC LIMIT ?) ORDER BY draw_num ASC").bind(limit).all();
       if (res && res.results) rows = res.results;
     } catch(e) {}
   }

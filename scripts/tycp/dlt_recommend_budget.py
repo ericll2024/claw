@@ -55,38 +55,37 @@ def main():
     
     draw_num = args.draw_num if args.draw_num else infer_next_draw(last_draw)
     
-    # 2. Get recommendations
-    front_pool = dlt_recommend.parse_pool(args.front_pool, dlt_recommend.DEFAULT_FRONT_POOL)
-    back_pool = dlt_recommend.parse_pool(args.back_pool, dlt_recommend.DEFAULT_BACK_POOL)
-    
-    # Generate a large limit of recommendations to extract frequencies
-    recommendations = dlt_recommend.recommend(front_pool, back_pool, limit=1000)
-    
-    if not recommendations:
-        print(json.dumps({"error": "No recommendations generated under the current rules"}, ensure_ascii=False))
-        sys.exit(1)
-        
-    # 3. Pick the core front and back numbers from the top recommendation
-    base_front = recommendations[0]['front']
-    base_back = recommendations[0]['back']
-    
-    # 4. Count frequencies of front numbers in high-scoring recommendations
-    front_counts = Counter()
-    for r in recommendations:
-        for num in r['front']:
-            front_counts[num] += 1
-            
-    # Sort remaining front pool numbers by frequency descending
-    remaining = [f"{num:02d}" for num in sorted(set(front_pool))]
-    remaining = [num for num in remaining if num not in base_front]
-    remaining.sort(key=lambda num: (-front_counts.get(num, 0), num))
-    
-    # Form the budget combinations
-    front_8 = sorted(base_front + remaining[:3])
-    front_10 = sorted(base_front + remaining[:5])
-    front_11 = sorted(base_front + remaining[:6])
-    
-    # Write the 1000 RMB single tickets (expanded budget_1000) to a temporary file
+    # 2. Get recommendations (dynamic v6.0 Markov-KNN pools when history is available)
+    history = dlt_recommend.load_history_from_db(db_file)
+    dyn_front, dyn_back, v6_bundles = dlt_recommend.compute_dynamic_pools_v6(history)
+
+    if v6_bundles and not args.front_pool and not args.back_pool:
+        base_front = v6_bundles['base_front']
+        base_back = v6_bundles['base_back']
+        front_8 = v6_bundles['front_8']
+        front_10 = v6_bundles['front_10']
+        front_11 = v6_bundles['front_11']
+    else:
+        front_pool = dlt_recommend.parse_pool(args.front_pool, dyn_front)
+        back_pool = dlt_recommend.parse_pool(args.back_pool, dyn_back)
+        recommendations = dlt_recommend.recommend(front_pool, back_pool, limit=1000)
+        if not recommendations:
+            print(json.dumps({"error": "No recommendations generated under the current rules"}, ensure_ascii=False))
+            sys.exit(1)
+        base_front = recommendations[0]['front']
+        base_back = recommendations[0]['back']
+        front_counts = Counter()
+        for r in recommendations:
+            for num in r['front']:
+                front_counts[num] += 1
+        remaining = [f"{num:02d}" for num in sorted(set(front_pool))]
+        remaining = [num for num in remaining if num not in base_front]
+        remaining.sort(key=lambda num: (-front_counts.get(num, 0), num))
+        front_8 = sorted(base_front + remaining[:3])
+        front_10 = sorted(base_front + remaining[:5])
+        front_11 = sorted(base_front + remaining[:6])
+
+    # Write the 500 RMB and 1000 RMB single tickets to a temporary file
     # for dlt_store_plan.py to consume
     singles_dir = Path(__file__).resolve().parents[2] / "tmp"
     singles_dir.mkdir(parents=True, exist_ok=True)
@@ -94,8 +93,16 @@ def main():
     
     singles_data = [
         {
+            "ticket_type": "budget_500",
+            "label": "500元档",
+            "budget": 500,
+            "front": " ".join(front_10),
+            "back": " ".join(base_back)
+        },
+        {
             "ticket_type": "budget_1000",
             "label": "1000元档",
+            "budget": 1000,
             "front": " ".join(front_11),
             "back": " ".join(base_back)
         }

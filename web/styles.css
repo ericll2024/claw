@@ -1025,7 +1025,7 @@ body::after {
 
 /* Runs Table Specific Column Widths */
 .runs-table tbody tr {
-  cursor: pointer;
+  cursor: default;
 }
 
 .runs-table th.col-run-time,

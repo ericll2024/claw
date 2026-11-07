@@ -1436,12 +1436,6 @@ if (agentDetail) {
       return;
     }
 
-    const runRow = event.target.closest("tr[data-run-id]");
-    if (runRow && !event.target.closest("button, a, input, select")) {
-      openRunLogModal(runRow.dataset.runId);
-      return;
-    }
-
     const viewConfigBtn = event.target.closest("button[data-view-config]");
     if (viewConfigBtn) {
       event.stopPropagation();
@@ -2426,12 +2420,6 @@ if (globalRunsContainer) {
       if (confirm("確定要刪除這條執行記錄嗎？")) {
         deleteRun(deleteBtn.dataset.runId, deleteBtn).then(() => loadGlobalRuns());
       }
-      return;
-    }
-
-    const runRow = event.target.closest("tr[data-run-id]");
-    if (runRow && !event.target.closest("button, a, input, select")) {
-      openRunLogModal(runRow.dataset.runId, globalRunsData);
       return;
     }
   });
