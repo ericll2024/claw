@@ -3663,11 +3663,15 @@ async function handleDLTRecommend(env) {
     }
   }
   const recent80 = history.slice(-80);
+  const consecCo = {};
   for (const d of recent80) {
     for (let i = 0; i < d.front.length; i++) {
       for (let j = i + 1; j < d.front.length; j++) {
         const key = `${d.front[i]}_${d.front[j]}`;
         coF[key] = (coF[key] || 0) + 1;
+        if (d.front[j] - d.front[i] === 1) {
+          consecCo[key] = (consecCo[key] || 0) + 1;
+        }
       }
     }
   }
@@ -3724,7 +3728,10 @@ async function handleDLTRecommend(env) {
     if ((last1F.has(n - 1) && last2F.has(n - 2)) || (last1F.has(n + 1) && last2F.has(n + 2))) s += 0.65;
     if ((tailFreq[n % 10] || 0) >= 3) s += 0.25;
     if (n >= 12 && n <= 29) s += 0.35;
-    frontScores[n] = s;
+    let bestAdj = 0;
+    if (n > 1) bestAdj = Math.max(bestAdj, (consecCo[`${n - 1}_${n}`] || 0) * 0.12);
+    if (n < 35) bestAdj = Math.max(bestAdj, (consecCo[`${n}_${n + 1}`] || 0) * 0.12);
+    frontScores[n] = s + bestAdj;
   }
 
   // Zone-balanced seed pool (1-12, 13-24, 25-35)
@@ -3764,8 +3771,14 @@ async function handleDLTRecommend(env) {
       }
     }
     let consec = 0;
-    for (let i = 0; i < 7; i++) if (sf8[i + 1] - sf8[i] === 1) consec++;
-    if (consec >= 1 && consec <= 2) sc += 0.80;
+    let consecBonus = 0;
+    for (let i = 0; i < 7; i++) {
+      if (sf8[i + 1] - sf8[i] === 1) {
+        consec++;
+        consecBonus += (consecCo[`${sf8[i]}_${sf8[i + 1]}`] || 0) * 0.15;
+      }
+    }
+    if (consec >= 1 && consec <= 2) sc += 0.90 + consecBonus;
 
     const tails = {};
     for (const x of sf8) tails[x % 10] = (tails[x % 10] || 0) + 1;
@@ -3801,6 +3814,12 @@ async function handleDLTRecommend(env) {
       for (const c of currSet) {
         const k = `${Math.min(n, c)}_${Math.max(n, c)}`;
         sc += (coF[k] || 0) * 0.06;
+        if (Math.abs(n - c) === 1) {
+          const otherSide = n - (c - n);
+          if (!currSet.includes(otherSide)) {
+            sc += 0.45 + (consecCo[k] || 0) * 0.12;
+          }
+        }
       }
       const nZ = n <= 12 ? 0 : (n <= 24 ? 1 : 2);
       if (nZ === minZ) sc += 0.45;
@@ -3867,9 +3886,11 @@ async function handleDLTRecommend(env) {
     backScores[b] = bs;
   }
 
-  let bestB2 = [3, 8];
+  const f11Set = new Set(f11Nums);
+  const allowedBack = rangeArr(1, 12).filter(b => !f11Set.has(b));
+  let bestB2 = allowedBack.slice(0, 2);
   let bestB2Score = -1e9;
-  for (const [b1, b2] of getCombinations(rangeArr(1, 12), 2)) {
+  for (const [b1, b2] of getCombinations(allowedBack, 2)) {
     let sc = backScores[b1] + backScores[b2];
     sc += (bPair[`${b1}_${b2}`] || 0) * 0.25;
     if ((b1 % 2) !== (b2 % 2)) sc += 0.65;
@@ -3916,7 +3937,7 @@ async function handleDLTRecommend(env) {
         nextDraw,
         nowStr,
         1540.0,
-        "dlt-v6.0-markov-knn",
+        "dlt-v7.0-consec-2nd",
         baseFront.join(","),
         front11.join(","),
         baseBack.join(","),
@@ -3925,8 +3946,8 @@ async function handleDLTRecommend(env) {
         baseBack.join(" "),
         2,
         singlesDetail,
-        `[v6.0多因子模型] 前区融合多周期指数衰减、马尔可夫转移、KNN历史相似形态与同出协同，核心胆码${baseFront.join(",")}；后区结合遗漏回补与奇偶大小均衡主防${baseBack.join(",")}。`,
-        "v6.0",
+        `[v7.0二连号与二等奖强化模型] 前后区严格去重零重复；前区融合多周期指数衰减、马尔可夫转移、KNN相似与2连号协同（核心胆码${baseFront.join(",")}）；后区排斥前区占号并结合遗漏回补主防${baseBack.join(",")}。`,
+        "v7.0",
         nowStr
       ).run();
     } catch (e) {
@@ -3983,13 +4004,17 @@ async function handleCPPredict(env) {
     for (const r of d.reds) if (r >= 1 && r <= 33) sc[r]++;
   }
 
-  // Pairwise co-occurrence in 65-draw window
+  // Pairwise & 2-Consecutive Pair co-occurrence in 65-draw window
   const co = {};
+  const consecCo = {};
   for (const d of recent65) {
     for (let i = 0; i < d.reds.length; i++) {
       for (let j = i + 1; j < d.reds.length; j++) {
         const k = `${d.reds[i]}_${d.reds[j]}`;
         co[k] = (co[k] || 0) + 1;
+        if (d.reds[j] - d.reds[i] === 1) {
+          consecCo[k] = (consecCo[k] || 0) + 1;
+        }
       }
     }
   }
@@ -4008,7 +4033,10 @@ async function handleCPPredict(env) {
     let s = rc[n] * 1.0 + sc[n] * 0.5;
     if (om[n] >= 3 && om[n] <= 6) s += 0.80;
     else if (om[n] === 1) s += 0.48;
-    scores[n] = s;
+    let bestAdj = 0;
+    if (n > 1) bestAdj = Math.max(bestAdj, (consecCo[`${n - 1}_${n}`] || 0) * 0.08);
+    if (n < 33) bestAdj = Math.max(bestAdj, (consecCo[`${n}_${n + 1}`] || 0) * 0.08);
+    scores[n] = s + bestAdj;
   }
 
   const rangeArr = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
@@ -4020,16 +4048,22 @@ async function handleCPPredict(env) {
   const rem = rangeArr(1, 33).sort((a, b) => scores[b] - scores[a] || a - b).filter(x => !base6.includes(x));
 
   const curr = [...base6];
-  for (let step = 0; step < 5; step++) {
+  for (let step = 0; step < 6; step++) {
     let bestN = rem[0];
     let bestVal = -1e9;
-    for (const n of rem.slice(0, 5)) {
+    for (const n of rem.slice(0, 6)) {
       let val = scores[n];
       for (const c of curr) {
         const k = `${Math.min(n, c)}_${Math.max(n, c)}`;
         val += (co[k] || 0) * 0.15;
+        if (Math.abs(n - c) === 1) {
+          const otherSide = n - (c - n);
+          if (!curr.includes(otherSide)) {
+            val += 0.40 + (consecCo[k] || 0) * 0.15;
+          }
+        }
       }
-      if (val > bestVal) {
+      if (val > bestVal || (val === bestVal && n < bestN)) {
         bestVal = val;
         bestN = n;
       }
@@ -4037,11 +4071,6 @@ async function handleCPPredict(env) {
     curr.push(bestN);
     rem.splice(rem.indexOf(bestN), 1);
   }
-
-  const reds8 = curr.slice(0, 8).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
-  const reds9 = curr.slice(0, 9).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
-  const reds10 = curr.slice(0, 10).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
-  const reds11 = curr.slice(0, 11).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
 
   // Blue Ball Multi-Factor Model (Omission Hazard + Multi-Horizon + Markov Road/Parity + KNN)
   const blueOm = {}, bf12 = {}, bf32 = {}, bf80 = {}, bTrans = {}, knnB = {};
@@ -4097,7 +4126,25 @@ async function handleCPPredict(env) {
   }
 
   const sortedBlues = rangeArr(1, 16).sort((a, b) => bScores[b] - bScores[a] || a - b);
-  const bestBlue = sortedBlues[0] ? String(sortedBlues[0]).padStart(2, "0") : "03";
+  const top1B = sortedBlues[0] || 3;
+  let chosenBlueNum = top1B;
+  let finalRedsCurr = curr.slice(0, 11);
+
+  if (finalRedsCurr.includes(top1B)) {
+    const disjointB = sortedBlues.find(b => !finalRedsCurr.includes(b)) || top1B;
+    if ((bScores[top1B] - bScores[disjointB]) < 0.25) {
+      chosenBlueNum = disjointB;
+    } else {
+      chosenBlueNum = top1B;
+      finalRedsCurr = curr.filter(x => x !== top1B).slice(0, 11);
+    }
+  }
+
+  const bestBlue = String(chosenBlueNum).padStart(2, "0");
+  const reds8 = finalRedsCurr.slice(0, 8).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+  const reds9 = finalRedsCurr.slice(0, 9).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+  const reds10 = finalRedsCurr.slice(0, 10).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+  const reds11 = finalRedsCurr.slice(0, 11).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
 
   // Save to cp_prediction_plans in D1
   if (env.DB) {
@@ -4122,7 +4169,7 @@ async function handleCPPredict(env) {
             issue_code, strategy_version, plan_type, bet_type, budget, ticket_count,
             bet_count, cost, blues, summary_json, status, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'predicted', datetime('now'), datetime('now'))
-        `).bind(nextIssue, "cp-v6.0", p.type, `${p.count}红+1蓝复式`, p.cost, 1, p.cost / 2, p.cost, bestBlue, summaryJson).run();
+        `).bind(nextIssue, "cp-v7.0", p.type, `${p.count}红+1蓝复式`, p.cost, 1, p.cost / 2, p.cost, bestBlue, summaryJson).run();
       }
     } catch (_) {}
   }

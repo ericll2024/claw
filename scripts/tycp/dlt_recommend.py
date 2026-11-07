@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import sqlite3
 import statistics
 from collections import Counter
@@ -65,189 +66,236 @@ def load_history_from_db(db_path=None):
 def compute_dynamic_pools_v6(history):
     if len(history) < 30:
         return DEFAULT_FRONT_POOL, DEFAULT_BACK_POOL, None
-    recent120 = history[-120:]
-    recent60 = history[-60:]
-    recent30 = history[-30:]
-    recent10 = history[-10:]
-    last1 = history[-1]
-    last2 = history[-2] if len(history) >= 2 else last1
-    last1_f = set(last1['front'])
-    last2_f = set(last2['front'])
+    window = history[-200:] if len(history) >= 200 else history
+    n_win = len(window)
+    last1_f = set(window[-1]['front'])
+    last2_f = set(window[-2]['front']) if n_win >= 2 else set()
+    last1_b = set(window[-1]['back'])
 
-    f10, f30, f60, f120 = Counter(), Counter(), Counter(), Counter()
-    for d in recent10: f10.update(d['front'])
-    for d in recent30: f30.update(d['front'])
-    for d in recent60: f60.update(d['front'])
-    for d in recent120: f120.update(d['front'])
+    f6, f15, f35, f90 = Counter(), Counter(), Counter(), Counter()
+    exp_f = {i: 0.0 for i in range(1, 36)}
+    for idx, d in enumerate(reversed(window)):
+        w = math.exp(-0.045 * idx)
+        for r in d['front']:
+            exp_f[r] += w
+            if idx < 6: f6[r] += 1
+            if idx < 15: f15[r] += 1
+            if idx < 35: f35[r] += 1
+            if idx < 90: f90[r] += 1
 
-    omission = {}
-    for n in range(1, 36):
+    om_f = {i: 0 for i in range(1, 36)}
+    for i in range(1, 36):
         gap = 0
-        for d in reversed(recent120):
-            if n in d['front']:
+        for d in reversed(window):
+            if i in d['front']:
                 break
             gap += 1
-        omission[n] = gap
+        om_f[i] = gap
 
-    trans_counts = Counter()
-    trans_base = Counter()
-    pair_counts = Counter()
-    for i in range(len(recent120) - 1):
-        cur = recent120[i]['front']
-        nxt = recent120[i + 1]['front']
-        for a in cur:
-            trans_base[a] += 1
-            for b in nxt:
-                trans_counts[(a, b)] += 1
-        for p in combinations(sorted(cur), 2):
-            pair_counts[p] += 1
+    trans1 = {i: 0.0 for i in range(1, 36)}
+    trans2 = {i: 0.0 for i in range(1, 36)}
+    co_f = Counter()
+    consec_co = Counter()
+    for idx in range(len(window) - 1):
+        cur_f = set(window[idx]['front'])
+        nxt_f = window[idx + 1]['front']
+        ov1 = len(cur_f & last1_f)
+        if ov1 > 0:
+            rw = 0.5 + 0.5 * (idx / len(window))
+            for nf in nxt_f:
+                trans1[nf] += ov1 * rw
+        if idx < len(window) - 2:
+            ov2 = len(cur_f & last2_f)
+            if ov2 > 0:
+                for nf in window[idx + 2]['front']:
+                    trans2[nf] += ov2 * 0.5
+    for d in window[-80:]:
+        for a, b in combinations(d['front'], 2):
+            co_f[(a, b)] += 1
+            if b - a == 1:
+                consec_co[(a, b)] += 1
 
-    knn_scores = []
-    lookback = history[-250:-1] if len(history) > 250 else history[:-1]
-    for i in range(len(lookback) - 1):
-        d = lookback[i]
-        overlap = len(set(d['front']) & last1_f)
-        z_a = dlt_zones(d['front'])
-        z_b = dlt_zones(last1['front'])
-        sim = overlap * 2.5 - abs(d['front_sum'] - last1['front_sum']) * 0.03 - sum(abs(z_a[k] - z_b[k]) * 0.4 for k in range(3))
-        knn_scores.append((sim, lookback[i + 1]))
-    knn_scores.sort(reverse=True, key=lambda x: x[0])
-    knn_next = Counter()
-    for sim, nxt_d in knn_scores[:25]:
-        for r in nxt_d['front']:
-            knn_next[r] += max(sim, 0.5)
+    knn_f = {i: 0.0 for i in range(1, 36)}
+    knn_b = {i: 0.0 for i in range(1, 13)}
+    if len(window) >= 30:
+        sims = []
+        for idx in range(1, len(window) - 1):
+            ov1 = len(set(window[idx]['front']) & last1_f)
+            ov2 = len(set(window[idx - 1]['front']) & last2_f)
+            b_ov = len(set(window[idx]['back']) & last1_b)
+            sim = ov1 * 2.2 + ov2 * 1.1 + b_ov * 1.2
+            if sim >= 2.2:
+                sims.append((sim, window[idx + 1]))
+        sims.sort(key=lambda x: x[0], reverse=True)
+        for sim, nxt_d in sims[:24]:
+            for r in nxt_d['front']:
+                knn_f[r] += sim * 0.35
+            for b in nxt_d['back']:
+                knn_b[b] += sim * 0.45
+
+    max_t1 = max(trans1.values()) or 1.0
+    max_t2 = max(trans2.values()) or 1.0
+    max_exp = max(exp_f.values()) or 1.0
+    max_knn = max(knn_f.values()) or 1.0
+    tail_freq = Counter(r % 10 for d in window[-10:] for r in d['front'])
 
     front_scores = {}
     for n in range(1, 36):
-        sc = 0.0
-        sc += (f10[n] / 10.0) * 3.0 + (f30[n] / 30.0) * 4.5 + (f60[n] / 60.0) * 3.2 + (f120[n] / 120.0) * 2.0
-        om = omission[n]
-        if 3 <= om <= 8:
-            sc += 0.65
-        elif 1 <= om <= 2:
-            sc += 0.25
-        elif om == 0:
-            sc += 0.12 if f30[n] >= 5 else -0.22
-        elif 9 <= om <= 14:
-            sc += 0.20
-        else:
-            sc -= 0.30
-        if ((n - 1) in last1_f) or ((n + 1) in last1_f):
-            sc += 0.40
-        if n in last2_f and n not in last1_f:
-            sc += 0.28
-        tr_prob = sum(trans_counts[(a, n)] / max(trans_base[a], 1) for a in last1['front'])
-        sc += tr_prob * 1.60
-        sc += knn_next[n] * 0.08
-        if 12 <= n <= 24:
-            sc += 0.22
-        front_scores[n] = sc
+        s = (exp_f[n] / max_exp) * 3.2 + (f15[n] / 15.0) * 2.4 + (f35[n] / 35.0) * 2.0 + (f90[n] / 90.0) * 1.2
+        s += (trans1[n] / max_t1) * 2.5 + (trans2[n] / max_t2) * 1.0 + (knn_f[n] / max_knn) * 1.8
+        om = om_f[n]
+        if 4 <= om <= 8: s += 1.15
+        elif 9 <= om <= 13: s += 0.70
+        elif 14 <= om <= 20: s += 0.85
+        elif om >= 21: s += 0.35
+        elif om == 1: s += 0.55
+        elif om == 0: s += 0.40 if f6[n] <= 2 else -0.45
+        if (n - 1 in last1_f) or (n + 1 in last1_f): s += 0.75
+        if ((n - 1 in last1_f and n - 2 in last2_f) or (n + 1 in last1_f and n + 2 in last2_f)): s += 0.65
+        if tail_freq[n % 10] >= 3: s += 0.25
+        if 12 <= n <= 29: s += 0.35
+        best_adj = 0.0
+        if n > 1: best_adj = max(best_adj, consec_co[(n - 1, n)] * 0.12)
+        if n < 35: best_adj = max(best_adj, consec_co[(n, n + 1)] * 0.12)
+        front_scores[n] = s + best_adj
 
-    ranked_fronts = [n for n, _ in sorted(front_scores.items(), key=lambda kv: (-kv[1], kv[0]))]
-    top13 = ranked_fronts[:13]
-    target_sum = statistics.median([d['front_sum'] for d in recent30])
+    z1 = sorted(range(1, 13), key=lambda x: -front_scores[x])
+    z2 = sorted(range(13, 25), key=lambda x: -front_scores[x])
+    z3 = sorted(range(25, 36), key=lambda x: -front_scores[x])
+    seed_pool = set(z1[:4] + z2[:4] + z3[:4])
+    for n in sorted(range(1, 36), key=lambda x: -front_scores[x]):
+        if len(seed_pool) >= 15:
+            break
+        seed_pool.add(n)
+    candidate_pool = sorted(seed_pool, key=lambda x: -front_scores[x])
 
-    best_5 = None
-    best_5_sc = -1e9
-    for combo in combinations(top13, 5):
-        z = dlt_zones(combo)
-        if min(z) < 1 or max(z) > 3:
+    top13 = candidate_pool[:13]
+    best_f8 = None
+    best_f8_sc = -1e9
+    for f8_c in combinations(top13, 8):
+        z_cnt = [sum(1 for x in f8_c if 1 <= x <= 12), sum(1 for x in f8_c if 13 <= x <= 24), sum(1 for x in f8_c if 25 <= x <= 35)]
+        if min(z_cnt) < 1 or max(z_cnt) > 4:
             continue
-        odd = sum(1 for x in combo if x % 2 == 1)
-        if odd not in (2, 3):
+        odd_cnt = sum(1 for x in f8_c if x % 2 == 1)
+        if odd_cnt < 2 or odd_cnt > 6:
             continue
-        consec = sum(1 for a, b in zip(combo, combo[1:]) if b - a == 1)
-        if consec > 2:
+        f_sum = sum(f8_c)
+        if f_sum < 95 or f_sum > 195:
             continue
-        sc = sum(front_scores[x] for x in combo)
-        pair_syn = sum(pair_counts[tuple(sorted(p))] for p in combinations(combo, 2))
-        sc += pair_syn * 0.04
-        sc -= abs(sum(combo) - target_sum) * 0.025
-        if sc > best_5_sc:
-            best_5_sc = sc
-            best_5 = sorted(combo)
+        sc = sum(front_scores[x] for x in f8_c)
+        for a, b in combinations(f8_c, 2):
+            sc += co_f[(min(a, b), max(a, b))] * 0.08
+        s_f8 = sorted(f8_c)
+        consec_pairs = [(a, b) for a, b in zip(s_f8, s_f8[1:]) if b - a == 1]
+        if 1 <= len(consec_pairs) <= 2:
+            sc += 0.90 + sum(consec_co[cp] * 0.15 for cp in consec_pairs)
+        tails = Counter(x % 10 for x in f8_c)
+        same_tails = sum(1 for v in tails.values() if v >= 2)
+        if 1 <= same_tails <= 3:
+            sc += 0.60
+        rep = len(set(f8_c) & last1_f)
+        if 1 <= rep <= 2:
+            sc += 0.70
+        elif rep >= 4:
+            sc -= 1.2
+        roads = [sum(1 for x in f8_c if x % 3 == r) for r in range(3)]
+        if min(roads) >= 2:
+            sc += 0.50
+        if sc > best_f8_sc:
+            best_f8_sc = sc
+            best_f8 = sorted(f8_c)
 
-    if best_5 is None:
-        best_5 = sorted(ranked_fronts[:5])
+    if not best_f8:
+        best_f8 = sorted(candidate_pool[:8])
+    rem = [x for x in sorted(range(1, 36), key=lambda x: -front_scores[x]) if x not in best_f8]
 
-    rem = [n for n in ranked_fronts if n not in best_5]
-    front_pool_15 = best_5 + rem[:10]
+    def rank_exp_f(curr_set, rem_list):
+        best_n, best_sc = None, -1e9
+        z_cnt = [sum(1 for x in curr_set if 1 <= x <= 12), sum(1 for x in curr_set if 13 <= x <= 24), sum(1 for x in curr_set if 25 <= x <= 35)]
+        min_z = z_cnt.index(min(z_cnt))
+        for n in rem_list[:10]:
+            sc = front_scores[n]
+            for c in curr_set:
+                pair = (min(n, c), max(n, c))
+                sc += co_f[pair] * 0.06
+                if abs(n - c) == 1:
+                    other_side = n - (c - n)
+                    if other_side not in curr_set:
+                        sc += 0.45 + consec_co[pair] * 0.12
+            n_z = 0 if n <= 12 else (1 if n <= 24 else 2)
+            if n_z == min_z:
+                sc += 0.45
+            if sc > best_sc:
+                best_sc = sc
+                best_n = n
+        return best_n
 
-    # Back balls (1..12, pick 2)
-    b10, b30, b60, b120 = Counter(), Counter(), Counter(), Counter()
-    for d in recent10: b10.update(d['back'])
-    for d in recent30: b30.update(d['back'])
-    for d in recent60: b60.update(d['back'])
-    for d in recent120: b120.update(d['back'])
+    f8 = list(best_f8)
+    n9 = rank_exp_f(f8, rem); f9 = sorted(f8 + [n9]); rem.remove(n9)
+    n10 = rank_exp_f(f9, rem); f10 = sorted(f9 + [n10]); rem.remove(n10)
+    n11 = rank_exp_f(f10, rem); f11 = sorted(f10 + [n11])
 
-    b_om = {}
+    om_b = {b: 0 for b in range(1, 13)}
     for b in range(1, 13):
         gap = 0
-        for d in reversed(recent120):
+        for d in reversed(window):
             if b in d['back']:
                 break
             gap += 1
-        b_om[b] = gap
+        om_b[b] = gap
+    bf10 = Counter(b for d in window[-10:] for b in d['back'])
+    bf25 = Counter(b for d in window[-25:] for b in d['back'])
+    bf60 = Counter(b for d in window[-60:] for b in d['back'])
+    b_trans, b_pair = Counter(), Counter()
+    for idx in range(len(window) - 1):
+        cb = set(window[idx]['back'])
+        nb = window[idx + 1]['back']
+        ov = len(cb & last1_b)
+        if ov > 0:
+            for x in nb:
+                b_trans[x] += ov
+    for d in window[-80:]:
+        b_pair[tuple(sorted(d['back']))] += 1
 
-    b_pair = Counter()
-    b_trans = Counter()
-    b_base = Counter()
-    for i in range(len(recent120) - 1):
-        cur_b = recent120[i]['back']
-        nxt_b = recent120[i + 1]['back']
-        b_pair[tuple(sorted(cur_b))] += 1
-        for a in cur_b:
-            b_base[a] += 1
-            for b in nxt_b:
-                b_trans[(a, b)] += 1
-
-    last_b_set = set(last1['back'])
     back_scores = {}
     for b in range(1, 13):
-        sc = (b10[b] / 10.0) * 1.8 + (b30[b] / 30.0) * 3.2 + (b60[b] / 60.0) * 2.5 + (b120[b] / 120.0) * 1.8
-        om = b_om[b]
-        if 3 <= om <= 8:
-            sc += 0.65
-        elif 1 <= om <= 2:
-            sc += 0.25
-        elif om >= 9:
-            sc += 0.35
-        elif om == 0:
-            sc -= 0.35
-        if b10[b] >= 4:
-            sc -= 0.50
-        tr_p = sum(b_trans[(a, b)] / max(b_base[a], 1) for a in last1['back'])
-        sc += tr_p * 1.2
-        if ((b - 1) in last_b_set) or ((b + 1) in last_b_set):
-            sc += 0.22
-        back_scores[b] = sc
+        om = om_b[b]
+        bs = 0.0
+        if 3 <= om <= 7: bs += 1.65
+        elif 8 <= om <= 13: bs += 1.45
+        elif 1 <= om <= 2: bs += 0.95
+        elif om == 0: bs += 0.40 if bf10[b] <= 2 else -0.50
+        else: bs += 1.00
+        bs += bf10[b] * 0.45 + bf25[b] * 0.45 + bf60[b] * 0.25
+        bs += b_trans[b] * 0.35 + knn_b[b] * 0.25
+        if (b - 1 in last1_b) or (b + 1 in last1_b):
+            bs += 0.45
+        back_scores[b] = bs
 
-    ranked_backs = [b for b, _ in sorted(back_scores.items(), key=lambda kv: (-kv[1], kv[0]))]
-    best_back_pair = None
-    best_bp_sc = -1e9
-    for pair in combinations(ranked_backs[:6], 2):
-        odd = sum(1 for x in pair if x % 2 == 1)
-        sc = back_scores[pair[0]] + back_scores[pair[1]]
-        if odd == 1:
-            sc += 0.35
-        if (pair[0] <= 6 and pair[1] >= 7) or (pair[1] <= 6 and pair[0] >= 7):
-            sc += 0.25
-        sc += b_pair[tuple(sorted(pair))] * 0.05
+    f11_set = set(f11)
+    allowed_back = [b for b in range(1, 13) if b not in f11_set]
+    best_back_pair, best_bp_sc = None, -1e9
+    for b1, b2 in combinations(allowed_back, 2):
+        sc = back_scores[b1] + back_scores[b2] + b_pair[(b1, b2)] * 0.25
+        if (b1 % 2) != (b2 % 2): sc += 0.65
+        if (b1 <= 6 and b2 >= 7): sc += 0.55
+        if 2 <= (b2 - b1) <= 8: sc += 0.35
         if sc > best_bp_sc:
             best_bp_sc = sc
-            best_back_pair = sorted(pair)
-    if best_back_pair is None:
-        best_back_pair = sorted(ranked_backs[:2])
+            best_back_pair = [b1, b2]
 
+    best_5 = sorted(sorted(f8, key=lambda x: -front_scores[x])[:5])
+    front_pool_15 = list(f11) + rem[:4]
+    ranked_backs = sorted(allowed_back, key=lambda b: -back_scores[b])
     rem_b = [b for b in ranked_backs if b not in best_back_pair]
     back_pool_4 = best_back_pair + rem_b[:2]
 
     v6_bundles = {
         'base_front': fmt(best_5),
-        'base_back': fmt(best_back_pair),
-        'front_8': fmt(sorted(best_5 + rem[:3])),
-        'front_10': fmt(sorted(best_5 + rem[:5])),
-        'front_11': fmt(sorted(best_5 + rem[:6])),
+        'base_back': fmt(sorted(best_back_pair)),
+        'front_8': fmt(f8),
+        'front_10': fmt(f10),
+        'front_11': fmt(f11),
         'ranked_fronts': fmt(front_pool_15),
         'ranked_backs': fmt(back_pool_4),
     }

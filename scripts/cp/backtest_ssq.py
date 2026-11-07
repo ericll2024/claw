@@ -942,173 +942,137 @@ def target_combo_bonus(combo, target_profile):
 
 
 def pick_reds_v6(history):
-    recent120 = history[-120:]
-    recent60 = history[-60:]
-    recent30 = history[-30:]
-    recent10 = history[-10:]
-    last1 = history[-1]
-    last2 = history[-2] if len(history) >= 2 else last1
-    last1_set = set(last1['reds'])
-    last2_set = set(last2['reds'])
+    w180 = history[-180:] if len(history) >= 180 else history
+    recent = history[-65:] if len(history) >= 65 else history
+    short_d = history[-15:] if len(history) >= 15 else history
+    last1 = set(history[-1]['reds'])
+    last_blue = history[-1]['blue']
 
-    f10, f30, f60, f120 = Counter(), Counter(), Counter(), Counter()
-    for d in recent10: f10.update(d['reds'])
-    for d in recent30: f30.update(d['reds'])
-    for d in recent60: f60.update(d['reds'])
-    for d in recent120: f120.update(d['reds'])
-
-    omission = {}
-    for n in range(1, 34):
-        gap = 0
-        for d in reversed(recent120):
-            if n in d['reds']:
-                break
-            gap += 1
-        omission[n] = gap
-
-    trans_counts = Counter()
-    trans_base = Counter()
-    pair_counts = Counter()
-    for i in range(len(recent120) - 1):
-        cur = recent120[i]['reds']
-        nxt = recent120[i + 1]['reds']
-        for a in cur:
-            trans_base[a] += 1
-            for b in nxt:
-                trans_counts[(a, b)] += 1
-        for p in itertools.combinations(sorted(cur), 2):
-            pair_counts[p] += 1
-
-    knn_scores = []
-    lookback = history[-250:-1] if len(history) > 250 else history[:-1]
-    for i in range(len(lookback) - 1):
-        d = lookback[i]
-        overlap = len(set(d['reds']) & last1_set)
-        z_a = zone_counts(d['reds'])
-        z_b = zone_counts(last1['reds'])
-        sim = overlap * 2.5 - abs(d['red_sum'] - last1['red_sum']) * 0.03 - sum(abs(z_a[k] - z_b[k]) * 0.4 for k in range(3))
-        knn_scores.append((sim, lookback[i + 1]))
-    knn_scores.sort(reverse=True, key=lambda x: x[0])
-    knn_next = Counter()
-    for sim, nxt_d in knn_scores[:25]:
-        for r in nxt_d['reds']:
-            knn_next[r] += max(sim, 0.5)
-
-    tail_f10 = Counter()
-    for d in recent10:
-        for r in d['reds']:
-            tail_f10[r % 10] += 1
-
-    red_scores = {}
-    for n in range(1, 34):
-        sc = 0.0
-        sc += (f10[n] / 10.0) * 3.2 + (f30[n] / 30.0) * 4.5 + (f60[n] / 60.0) * 3.0 + (f120[n] / 120.0) * 2.0
-        om = omission[n]
-        if 3 <= om <= 7:
-            sc += 0.68
-        elif 1 <= om <= 2:
-            sc += 0.28
-        elif om == 0:
-            sc += 0.15 if f30[n] >= 6 else -0.25
-        elif 8 <= om <= 12:
-            sc += 0.22
-        else:
-            sc -= 0.30
-
-        has_neighbor = ((n - 1) in last1_set) or ((n + 1) in last1_set)
-        if has_neighbor:
-            sc += 0.42
-        if n in last2_set and n not in last1_set:
-            sc += 0.30
-
-        tr_prob = sum(trans_counts[(a, n)] / max(trans_base[a], 1) for a in last1['reds'])
-        sc += tr_prob * 1.65
-        sc += knn_next[n] * 0.08
-        if 4 <= tail_f10[n % 10] <= 9:
-            sc += 0.22
-        if 12 <= n <= 22:
-            sc += 0.28
-        elif 8 <= n <= 26:
-            sc += 0.12
-        red_scores[n] = sc
-
-    ranked_reds = [n for n, _ in sorted(red_scores.items(), key=lambda kv: (-kv[1], kv[0]))]
-    top14 = ranked_reds[:14]
-    target_sum = statistics.median([d['red_sum'] for d in recent30])
-
-    best_7 = None
-    best_7_sc = -1e9
-    for combo in itertools.combinations(top14, 7):
-        z = zone_counts(combo)
-        if min(z) < 1 or max(z) > 4:
-            continue
-        odd = sum(1 for x in combo if x % 2 == 1)
-        if not (2 <= odd <= 5):
-            continue
-        consec = sum(1 for a, b in zip(combo, combo[1:]) if b - a == 1)
-        if consec < 1 or consec > 2:
-            continue
-        sc = sum(red_scores[x] for x in combo)
-        pair_syn = sum(pair_counts[tuple(sorted(p))] for p in itertools.combinations(combo, 2))
-        sc += pair_syn * 0.035
-        avg_6_sum = sum(combo) * 6.0 / 7.0
-        sc -= abs(avg_6_sum - target_sum) * 0.025
-        if sc > best_7_sc:
-            best_7_sc = sc
-            best_7 = sorted(combo)
-
-    if best_7 is None:
-        best_7 = sorted(ranked_reds[:7])
-
-    rem = [n for n in ranked_reds if n not in best_7]
-    reds8 = sorted(best_7 + rem[:1])
-    candidate_pool = best_7 + rem[:8]
-
-    b10 = Counter(d['blue'] for d in recent10)
-    b30 = Counter(d['blue'] for d in recent30)
-    b60 = Counter(d['blue'] for d in recent60)
-    b120 = Counter(d['blue'] for d in recent120)
-    b_om = {}
+    blue_om = {b: 0 for b in range(1, 17)}
     for b in range(1, 17):
         gap = 0
-        for d in reversed(recent120):
+        for d in reversed(w180):
             if d['blue'] == b:
                 break
             gap += 1
-        b_om[b] = gap
+        blue_om[b] = gap
+    bf12 = Counter(d['blue'] for d in w180[-12:])
+    bf32 = Counter(d['blue'] for d in w180[-32:])
+    bf80 = Counter(d['blue'] for d in w180[-80:])
+    b_trans, b_road, b_par, knn_b = Counter(), Counter(), Counter(), Counter()
+    for idx in range(1, len(w180) - 1):
+        cb, nb = w180[idx]['blue'], w180[idx + 1]['blue']
+        if cb == last_blue:
+            b_trans[nb] += 1
+        if cb % 3 == last_blue % 3:
+            b_road[nb % 3] += 1
+        if cb % 2 == last_blue % 2:
+            b_par[nb % 2] += 1
+        ov1 = len(set(w180[idx]['reds']) & last1)
+        if ov1 >= 2:
+            knn_b[nb] += ov1
 
-    b_trans = Counter()
-    b_base = Counter()
-    for i in range(len(recent120) - 1):
-        a = recent120[i]['blue']
-        b = recent120[i + 1]['blue']
-        b_base[a] += 1
-        b_trans[(a, b)] += 1
-
-    last_b = last1['blue']
-    blue_scores = {}
+    b_scores = {}
+    max_kb = max(knn_b.values()) or 1.0
     for b in range(1, 17):
-        sc = (b10[b] / 10.0) * 1.2 + (b30[b] / 30.0) * 2.8 + (b60[b] / 60.0) * 2.5 + (b120[b] / 120.0) * 2.0
-        om = b_om[b]
-        if 8 <= om <= 22:
-            sc += 0.85
-        elif 4 <= om <= 7:
-            sc += 0.45
-        elif om >= 23:
-            sc += 0.55
-        elif om <= 1:
-            sc -= 0.65
-        if b10[b] >= 3:
-            sc -= 0.70
-        sc += (b_trans[(last_b, b)] / max(b_base[last_b], 1)) * 1.5
-        if (b % 2) != (last_b % 2):
-            sc += 0.22
-        if (b > 8) != (last_b > 8):
-            sc += 0.18
-        blue_scores[b] = sc
+        om_b = blue_om[b]
+        bs = 0.0
+        if 5 <= om_b <= 13:
+            bs += 1.60
+        elif 14 <= om_b <= 22:
+            bs += 1.85
+        elif 2 <= om_b <= 4:
+            bs += 1.30
+        elif om_b >= 23:
+            bs += 1.40
+        elif om_b == 1:
+            bs += 0.75
+        elif om_b == 0:
+            bs -= 0.70
+        bs += bf12[b] * 0.45 + bf32[b] * 0.55 + bf80[b] * 0.35
+        bs += b_trans[b] * 0.90
+        bs += (b_road[b % 3] / max(1, sum(b_road.values()))) * 1.15
+        bs += (b_par[b % 2] / max(1, sum(b_par.values()))) * 0.85
+        bs += (knn_b[b] / max_kb) * 0.95
+        if 2 <= abs(b - last_blue) <= 9:
+            bs += 0.35
+        b_scores[b] = bs
 
-    ranked_blues = [b for b, _ in sorted(blue_scores.items(), key=lambda kv: (-kv[1], kv[0]))]
-    best_blue = ranked_blues[0]
+    ranked_blues = sorted(range(1, 17), key=lambda b: (-b_scores[b], b))
+
+    rc = Counter(r for d in recent for r in d['reds'])
+    sc = Counter(r for d in short_d for r in d['reds'])
+    co = Counter()
+    consec_co = Counter()
+    for d in recent:
+        for a, b in itertools.combinations(d['reds'], 2):
+            co[(a, b)] += 1
+            if b - a == 1:
+                consec_co[(a, b)] += 1
+
+    om = {}
+    for n in range(1, 34):
+        g = 0
+        for d in reversed(recent):
+            if n in d['reds']:
+                break
+            g += 1
+        om[n] = g
+
+    scores = {}
+    for n in range(1, 34):
+        s = rc[n] * 1.0 + sc[n] * 0.5
+        if 3 <= om[n] <= 6:
+            s += 0.80
+        elif om[n] == 1:
+            s += 0.48
+        best_adj = 0.0
+        if n > 1:
+            best_adj = max(best_adj, consec_co[(n - 1, n)] * 0.08)
+        if n < 33:
+            best_adj = max(best_adj, consec_co[(n, n + 1)] * 0.08)
+        scores[n] = s + best_adj
+
+    z1 = sorted(range(1, 12), key=lambda x: (-scores[x], x))
+    z2 = sorted(range(12, 23), key=lambda x: (-scores[x], x))
+    z3 = sorted(range(23, 34), key=lambda x: (-scores[x], x))
+    base6 = [z1[0], z1[1], z2[0], z2[1], z3[0], z3[1]]
+    rem = [x for x in sorted(range(1, 34), key=lambda x: (-scores[x], x)) if x not in base6]
+
+    curr = list(base6)
+    for _ in range(6):
+        def cand_sc(n):
+            v = scores[n]
+            for c in curr:
+                pair = (min(n, c), max(n, c))
+                v += co[pair] * 0.15
+                if abs(n - c) == 1:
+                    other_side = n - (c - n)
+                    if other_side not in curr:
+                        v += 0.40 + consec_co[pair] * 0.15
+            return (v, -n)
+        bn = max(rem[:6], key=cand_sc)
+        curr.append(bn)
+        rem.remove(bn)
+
+    top1_b = ranked_blues[0]
+    if top1_b not in set(curr[:11]):
+        best_blue = top1_b
+        final_curr = curr[:11]
+    else:
+        disjoint_b = next(b for b in ranked_blues if b not in set(curr[:11]))
+        if (b_scores[top1_b] - b_scores[disjoint_b]) < 0.25:
+            best_blue = disjoint_b
+            final_curr = curr[:11]
+        else:
+            best_blue = top1_b
+            final_curr = [x for x in curr if x != best_blue][:11]
+
+    best_7 = sorted(final_curr[:7])
+    reds8 = sorted(final_curr[:8])
+    candidate_pool = list(final_curr) + [x for x in rem if x != best_blue][:4]
+    disjoint_blue_rank = [best_blue] + [b for b in ranked_blues if b != best_blue and b not in set(final_curr)][:3]
+    target_sum = statistics.median([d['red_sum'] for d in recent[-30:]])
 
     return {
         'bet_type': '7红+1蓝复式',
@@ -1124,14 +1088,14 @@ def pick_reds_v6(history):
             'ac_target': 8,
             'zone_target': [2, 2, 2],
             'candidate_pool': candidate_pool,
-            'blue_rank': ranked_blues[:4],
+            'blue_rank': disjoint_blue_rank,
             'reds8': reds8,
         },
     }
 
 
 def build_strategy(history, strategy_version):
-    if strategy_version in {'cp-v6.0', 'cp-v6'}:
+    if strategy_version in {'cp-v7.0', 'cp-v7', 'cp-v6.0', 'cp-v6'}:
         return pick_reds_v6(history)
     if strategy_version == 'cp-v5.4':
         return pick_reds_v3(history, single_blue=True, candidate_mode='v5.2')

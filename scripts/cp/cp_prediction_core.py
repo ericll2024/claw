@@ -19,7 +19,7 @@ from backtest_ssq import DB_PATH, PRIZE_MAP, build_strategy, ensure_tables, load
 _current_dir = Path(__file__).resolve().parent
 ROOT = _current_dir.parents[1]
 PRED_LOG = ROOT / 'state' / 'cp' / 'predictions.jsonl'
-STRATEGY_VERSION = 'cp-v6.0'
+STRATEGY_VERSION = 'cp-v7.0'
 
 CREATE_SQL = '''
 CREATE TABLE IF NOT EXISTS cp_prediction_plans (
