@@ -131,7 +131,7 @@ def main():
         "--draw-num", draw_num,
         "--plan-time", plan_time,
         "--budget", str(budget),
-        "--strategy-model", "dlt-recommend-budget",
+        "--strategy-model", "dlt-v8.0-math-consec",
         "--front-core", ",".join(base_front),
         "--front-secondary", ",".join(front_11),
         "--back-core", ",".join(base_back),
@@ -143,7 +143,8 @@ def main():
         "--ref-back", " ".join(base_back),
         "--ref-label", "500元档",
         "--singles-file", str(singles_file_path),
-        "--logic-text", f"前区以核心{','.join(base_front)}为基础，后区主防{','.join(base_back)}。通过推荐频率扩展：100元档选8码复式，500元档选10码复式，1000元档选11码复式。"
+        "--logic-text", f"[v8.0数学危险率校准与二连号强化模型] 前后区严格去重零重复；前区融合多周期指数衰减、马尔可夫转移、KNN相似与经验Hazard危险率、2连号遗漏协同（核心胆码{','.join(base_front)}）；后区排斥前区占号并结合二项遗漏回补主防{','.join(base_back)}。",
+        "--version", "v8.0"
     ]
     
     store_res = subprocess.run(cmd, capture_output=True, text=True)

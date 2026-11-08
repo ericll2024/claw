@@ -3676,6 +3676,18 @@ async function handleDLTRecommend(env) {
     }
   }
 
+  // 3.1 Consecutive Pair Omission Gap (cpOm)
+  const cpOm = {};
+  for (let a = 1; a <= 34; a++) {
+    let g = 0;
+    for (let idx = nWin - 1; idx >= 0; idx--) {
+      const fs = history[idx].front;
+      if (fs.includes(a) && fs.includes(a + 1)) break;
+      g++;
+    }
+    cpOm[`${a}_${a + 1}`] = g;
+  }
+
   // 4. K-Nearest Historical Analog Pattern Matching
   if (nWin >= 30) {
     const sims = [];
@@ -3717,12 +3729,14 @@ async function handleDLTRecommend(env) {
     s += (knnF[n] / maxKnn) * 1.8;
 
     const om = omF[n];
-    if (om >= 4 && om <= 8) s += 1.15;
-    else if (om >= 9 && om <= 13) s += 0.70;
-    else if (om >= 14 && om <= 20) s += 0.85;
+    if (om >= 2 && om <= 6) s += 1.25;
+    else if (om === 7 || om === 8) s += 0.85;
+    else if (om === 9 || om === 10 || om === 13 || om === 15) s += 0.95;
+    else if (om === 11 || om === 12 || om === 14) s += 0.45;
+    else if (om >= 16 && om <= 20) s += 0.85;
     else if (om >= 21) s += 0.35;
     else if (om === 1) s += 0.55;
-    else if (om === 0) s += f6[n] <= 2 ? 0.40 : -0.45;
+    else if (om === 0) s += f6[n] <= 2 ? 0.45 : -0.45;
 
     if (last1F.has(n - 1) || last1F.has(n + 1)) s += 0.75;
     if ((last1F.has(n - 1) && last2F.has(n - 2)) || (last1F.has(n + 1) && last2F.has(n + 2))) s += 0.65;
@@ -3773,9 +3787,15 @@ async function handleDLTRecommend(env) {
     let consec = 0;
     let consecBonus = 0;
     for (let i = 0; i < 7; i++) {
-      if (sf8[i + 1] - sf8[i] === 1) {
+      const a = sf8[i];
+      const b = sf8[i + 1];
+      if (b - a === 1) {
         consec++;
-        consecBonus += (consecCo[`${sf8[i]}_${sf8[i + 1]}`] || 0) * 0.15;
+        const pk = `${a}_${b}`;
+        consecBonus += (consecCo[pk] || 0) * 0.15;
+        const gcp = cpOm[pk] !== undefined ? cpOm[pk] : 999;
+        if (gcp <= 9 || (gcp >= 25 && gcp <= 34)) consecBonus += 0.25;
+        if (last1F.has(a - 1) && last1F.has(b + 1)) consecBonus -= 0.35;
       }
     }
     if (consec >= 1 && consec <= 2) sc += 0.90 + consecBonus;
@@ -3880,6 +3900,8 @@ async function handleDLTRecommend(env) {
     else if (om >= 1 && om <= 2) bs += 0.95;
     else if (om === 0) bs += bf10[b] <= 2 ? 0.40 : -0.50;
     else bs += 1.00;
+    if ([2, 4, 5, 7, 10, 11].includes(om)) bs += 0.25;
+    else if (om === 1) bs -= 0.20;
     bs += bf10[b] * 0.45 + bf25[b] * 0.45 + bf60[b] * 0.25;
     bs += bTrans[b] * 0.35 + (knnB[b] || 0) * 0.25;
     if (last1B.has(b - 1) || last1B.has(b + 1)) bs += 0.45;
@@ -3937,7 +3959,7 @@ async function handleDLTRecommend(env) {
         nextDraw,
         nowStr,
         1540.0,
-        "dlt-v7.0-consec-2nd",
+        "dlt-v8.0-math-consec",
         baseFront.join(","),
         front11.join(","),
         baseBack.join(","),
@@ -3946,8 +3968,8 @@ async function handleDLTRecommend(env) {
         baseBack.join(" "),
         2,
         singlesDetail,
-        `[v7.0二连号与二等奖强化模型] 前后区严格去重零重复；前区融合多周期指数衰减、马尔可夫转移、KNN相似与2连号协同（核心胆码${baseFront.join(",")}）；后区排斥前区占号并结合遗漏回补主防${baseBack.join(",")}。`,
-        "v7.0",
+        `[v8.0数学危险率校准与二连号强化模型] 前后区严格去重零重复；前区融合多周期指数衰减、马尔可夫转移、KNN相似与经验Hazard危险率、2连号遗漏协同（核心胆码${baseFront.join(",")}）；后区排斥前区占号并结合二项遗漏回补主防${baseBack.join(",")}。`,
+        "v8.0",
         nowStr
       ).run();
     } catch (e) {
@@ -3991,6 +4013,7 @@ async function handleCPPredict(env) {
   const recent65 = history.slice(-65);
   const short15 = history.slice(-15);
   const last1 = new Set(nWin >= 1 ? history[nWin - 1].reds : [2, 5, 14, 18, 24, 28]);
+  const last2 = new Set(nWin >= 2 ? history[nWin - 2].reds : []);
   const lastBlue = nWin >= 1 ? history[nWin - 1].blue : 3;
 
   const rc = {}, sc = {}, om = {}, scores = {};
@@ -4033,9 +4056,16 @@ async function handleCPPredict(env) {
     let s = rc[n] * 1.0 + sc[n] * 0.5;
     if (om[n] >= 3 && om[n] <= 6) s += 0.80;
     else if (om[n] === 1) s += 0.48;
+    else if (om[n] === 7) s += 0.35;
     let bestAdj = 0;
-    if (n > 1) bestAdj = Math.max(bestAdj, (consecCo[`${n - 1}_${n}`] || 0) * 0.08);
-    if (n < 33) bestAdj = Math.max(bestAdj, (consecCo[`${n}_${n + 1}`] || 0) * 0.08);
+    const pairs = (n > 1 ? [[n - 1, n]] : []).concat(n < 33 ? [[n, n + 1]] : []);
+    for (const [a, b] of pairs) {
+      let ps = (consecCo[`${a}_${b}`] || 0) * 0.08;
+      if ((last1.has(a - 1) || last1.has(b + 1)) && (last2.has(a) || last2.has(b))) {
+        ps += 0.15;
+      }
+      if (ps > bestAdj) bestAdj = ps;
+    }
     scores[n] = s + bestAdj;
   }
 
@@ -4059,7 +4089,13 @@ async function handleCPPredict(env) {
         if (Math.abs(n - c) === 1) {
           const otherSide = n - (c - n);
           if (!curr.includes(otherSide)) {
-            val += 0.40 + (consecCo[k] || 0) * 0.15;
+            let cb = 0.40 + (consecCo[k] || 0) * 0.15;
+            const a = Math.min(n, c);
+            const b = Math.max(n, c);
+            if ((last1.has(a - 1) || last1.has(b + 1)) && (last2.has(a) || last2.has(b))) {
+              cb += 0.28;
+            }
+            val += cb;
           }
         }
       }
@@ -4116,6 +4152,8 @@ async function handleCPPredict(env) {
     else if (omB === 1) bs += 0.75;
     else if (omB === 0) bs -= 0.70;
 
+    if ([5, 11, 12, 13].includes(omB)) bs += 0.20;
+
     bs += bf12[b] * 0.45 + bf32[b] * 0.55 + bf80[b] * 0.35;
     bs += (bTrans[b] || 0) * 0.90;
     bs += (bRoad[b % 3] / roadSum) * 1.15;
@@ -4169,7 +4207,7 @@ async function handleCPPredict(env) {
             issue_code, strategy_version, plan_type, bet_type, budget, ticket_count,
             bet_count, cost, blues, summary_json, status, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'predicted', datetime('now'), datetime('now'))
-        `).bind(nextIssue, "cp-v7.0", p.type, `${p.count}红+1蓝复式`, p.cost, 1, p.cost / 2, p.cost, bestBlue, summaryJson).run();
+        `).bind(nextIssue, "cp-v8.0", p.type, `${p.count}红+1蓝复式`, p.cost, 1, p.cost / 2, p.cost, bestBlue, summaryJson).run();
       }
     } catch (_) {}
   }

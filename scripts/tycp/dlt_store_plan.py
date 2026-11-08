@@ -6,6 +6,10 @@ from itertools import combinations
 from pathlib import Path
 
 DB_PATH = Path('/home/eric/Documents/workspace/state/tycp/data/dlt_history.sqlite3')
+if not DB_PATH.exists():
+    fallback = Path(__file__).resolve().parents[2] / "data" / "traeclaw.sqlite3"
+    if fallback.exists():
+        DB_PATH = fallback
 
 
 def parse_nums(text):

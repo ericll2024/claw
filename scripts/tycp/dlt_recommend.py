@@ -115,6 +115,16 @@ def compute_dynamic_pools_v6(history):
             if b - a == 1:
                 consec_co[(a, b)] += 1
 
+    cp_om = {}
+    for a in range(1, 35):
+        g = 0
+        for d in reversed(window):
+            fs = set(d['front'])
+            if a in fs and (a + 1) in fs:
+                break
+            g += 1
+        cp_om[(a, a + 1)] = g
+
     knn_f = {i: 0.0 for i in range(1, 36)}
     knn_b = {i: 0.0 for i in range(1, 13)}
     if len(window) >= 30:
@@ -144,12 +154,14 @@ def compute_dynamic_pools_v6(history):
         s = (exp_f[n] / max_exp) * 3.2 + (f15[n] / 15.0) * 2.4 + (f35[n] / 35.0) * 2.0 + (f90[n] / 90.0) * 1.2
         s += (trans1[n] / max_t1) * 2.5 + (trans2[n] / max_t2) * 1.0 + (knn_f[n] / max_knn) * 1.8
         om = om_f[n]
-        if 4 <= om <= 8: s += 1.15
-        elif 9 <= om <= 13: s += 0.70
-        elif 14 <= om <= 20: s += 0.85
+        if 2 <= om <= 6: s += 1.25
+        elif om in (7, 8): s += 0.85
+        elif om in (9, 10, 13, 15): s += 0.95
+        elif om in (11, 12, 14): s += 0.45
+        elif 16 <= om <= 20: s += 0.85
         elif om >= 21: s += 0.35
         elif om == 1: s += 0.55
-        elif om == 0: s += 0.40 if f6[n] <= 2 else -0.45
+        elif om == 0: s += 0.45 if f6[n] <= 2 else -0.45
         if (n - 1 in last1_f) or (n + 1 in last1_f): s += 0.75
         if ((n - 1 in last1_f and n - 2 in last2_f) or (n + 1 in last1_f and n + 2 in last2_f)): s += 0.65
         if tail_freq[n % 10] >= 3: s += 0.25
@@ -189,6 +201,12 @@ def compute_dynamic_pools_v6(history):
         consec_pairs = [(a, b) for a, b in zip(s_f8, s_f8[1:]) if b - a == 1]
         if 1 <= len(consec_pairs) <= 2:
             sc += 0.90 + sum(consec_co[cp] * 0.15 for cp in consec_pairs)
+            for a, b in consec_pairs:
+                gcp = cp_om.get((a, b), 999)
+                if gcp <= 9 or (25 <= gcp <= 34):
+                    sc += 0.25
+                if ((a - 1) in last1_f) and ((b + 1) in last1_f):
+                    sc -= 0.35
         tails = Counter(x % 10 for x in f8_c)
         same_tails = sum(1 for v in tails.values() if v >= 2)
         if 1 <= same_tails <= 3:
@@ -266,6 +284,8 @@ def compute_dynamic_pools_v6(history):
         elif 1 <= om <= 2: bs += 0.95
         elif om == 0: bs += 0.40 if bf10[b] <= 2 else -0.50
         else: bs += 1.00
+        if om in (2, 4, 5, 7, 10, 11): bs += 0.25
+        elif om == 1: bs -= 0.20
         bs += bf10[b] * 0.45 + bf25[b] * 0.45 + bf60[b] * 0.25
         bs += b_trans[b] * 0.35 + knn_b[b] * 0.25
         if (b - 1 in last1_b) or (b + 1 in last1_b):

@@ -946,6 +946,7 @@ def pick_reds_v6(history):
     recent = history[-65:] if len(history) >= 65 else history
     short_d = history[-15:] if len(history) >= 15 else history
     last1 = set(history[-1]['reds'])
+    last2 = set(history[-2]['reds']) if len(history) >= 2 else set()
     last_blue = history[-1]['blue']
 
     blue_om = {b: 0 for b in range(1, 17)}
@@ -989,6 +990,8 @@ def pick_reds_v6(history):
             bs += 0.75
         elif om_b == 0:
             bs -= 0.70
+        if om_b in (5, 11, 12, 13):
+            bs += 0.20
         bs += bf12[b] * 0.45 + bf32[b] * 0.55 + bf80[b] * 0.35
         bs += b_trans[b] * 0.90
         bs += (b_road[b % 3] / max(1, sum(b_road.values()))) * 1.15
@@ -1026,11 +1029,15 @@ def pick_reds_v6(history):
             s += 0.80
         elif om[n] == 1:
             s += 0.48
+        elif om[n] == 7:
+            s += 0.35
         best_adj = 0.0
-        if n > 1:
-            best_adj = max(best_adj, consec_co[(n - 1, n)] * 0.08)
-        if n < 33:
-            best_adj = max(best_adj, consec_co[(n, n + 1)] * 0.08)
+        for pair in ([(n - 1, n)] if n > 1 else []) + ([(n, n + 1)] if n < 33 else []):
+            a, b = pair
+            ps = consec_co[pair] * 0.08
+            if ((a - 1 in last1) or (b + 1 in last1)) and ((a in last2) or (b in last2)):
+                ps += 0.15
+            best_adj = max(best_adj, ps)
         scores[n] = s + best_adj
 
     z1 = sorted(range(1, 12), key=lambda x: (-scores[x], x))
@@ -1050,6 +1057,9 @@ def pick_reds_v6(history):
                     other_side = n - (c - n)
                     if other_side not in curr:
                         v += 0.40 + consec_co[pair] * 0.15
+                        a, b = pair
+                        if ((a - 1 in last1) or (b + 1 in last1)) and ((a in last2) or (b in last2)):
+                            v += 0.28
             return (v, -n)
         bn = max(rem[:6], key=cand_sc)
         curr.append(bn)
@@ -1095,7 +1105,7 @@ def pick_reds_v6(history):
 
 
 def build_strategy(history, strategy_version):
-    if strategy_version in {'cp-v7.0', 'cp-v7', 'cp-v6.0', 'cp-v6'}:
+    if strategy_version in {'cp-v8.0', 'cp-v8', 'cp-v7.0', 'cp-v7', 'cp-v6.0', 'cp-v6'}:
         return pick_reds_v6(history)
     if strategy_version == 'cp-v5.4':
         return pick_reds_v3(history, single_blue=True, candidate_mode='v5.2')
