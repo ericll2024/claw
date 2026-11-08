@@ -3554,6 +3554,184 @@ async function handleRunTask(taskId, request, env, triggerType = "manual") {
   });
 }
 
+function computeAdaptiveDLTWeights(history) {
+  const nWin = history.length;
+  if (nWin < 15) {
+    return {
+      wConsec: 1.0, wRepeat: 1.0, wHot: 1.0, wHazard: 1.0,
+      wZone: [1.0, 1.0, 1.0], wBackOdd: 1.0, wBackEven: 1.0,
+      label: "[v9.0默认基准配比] 连号1.0x 重号1.0x 热号1.0x 危险率1.0x 三区(1.0,1.0,1.0)",
+      metrics: {}
+    };
+  }
+
+  // 1. Consecutive pair momentum in last 15
+  const w15 = history.slice(-15);
+  let consecCnt = 0;
+  let repSum = 0;
+  for (let idx = 1; idx < w15.length; idx++) {
+    const cur = new Set(w15[idx].front);
+    const prev = new Set(w15[idx - 1].front);
+    let overlap = 0;
+    for (const x of cur) if (prev.has(x)) overlap++;
+    repSum += overlap;
+    const fs = w15[idx].front;
+    let hasC = false;
+    for (let i = 0; i < fs.length - 1; i++) {
+      if (fs[i + 1] - fs[i] === 1) { hasC = true; break; }
+    }
+    if (hasC) consecCnt++;
+  }
+  const pConsec = consecCnt / (w15.length - 1);
+  const muRep = repSum / (w15.length - 1);
+  const wConsec = Math.max(0.85, Math.min(1.25, 1.0 + 0.80 * (pConsec - 0.493)));
+  const wRepeat = Math.max(0.80, Math.min(1.25, 1.0 + 0.40 * (muRep - 0.727)));
+
+  // 2. Zone distribution in last 15 (1-12, 13-24, 25-35)
+  let z1 = 0, z2 = 0, z3 = 0;
+  for (const d of w15) {
+    for (const x of d.front) {
+      if (x <= 12) z1++;
+      else if (x <= 24) z2++;
+      else z3++;
+    }
+  }
+  const wZ1 = Math.max(0.90, Math.min(1.15, 1.0 + 0.015 * (25.7 - z1)));
+  const wZ2 = Math.max(0.90, Math.min(1.15, 1.0 + 0.015 * (25.7 - z2)));
+  const wZ3 = Math.max(0.90, Math.min(1.15, 1.0 + 0.015 * (23.6 - z3)));
+
+  // 3. Hot vs Omission Hazard in last 10 draws
+  let hotCnt = 0, warmCnt = 0, totalFront = 0;
+  for (let i = Math.max(0, nWin - 10); i < nWin; i++) {
+    const curF = history[i].front;
+    const prevs = history.slice(0, i);
+    for (const n of curF) {
+      let gap = 0;
+      for (let j = prevs.length - 1; j >= 0; j--) {
+        if (prevs[j].front.includes(n)) break;
+        gap++;
+      }
+      if (gap <= 2) hotCnt++;
+      else if (gap >= 3 && gap <= 6) warmCnt++;
+      totalFront++;
+    }
+  }
+  const rHot = totalFront > 0 ? hotCnt / totalFront : 0.36;
+  const rWarm = totalFront > 0 ? warmCnt / totalFront : 0.42;
+  const wHot = Math.max(0.85, Math.min(1.25, 1.0 + 0.80 * (rHot - 0.36)));
+  const wHazard = Math.max(0.85, Math.min(1.25, 1.0 + 0.80 * (rWarm - 0.42)));
+
+  // 4. Back Zone Parity in last 12
+  const w12 = history.slice(-12);
+  let backOdd = 0, totalBack = 0;
+  for (const d of w12) {
+    for (const b of d.back) {
+      if (b % 2 === 1) backOdd++;
+      totalBack++;
+    }
+  }
+  const rOdd = totalBack > 0 ? backOdd / totalBack : 0.5;
+  const wBackOdd = rOdd < 0.45 ? 1.15 : (rOdd > 0.55 ? 0.90 : 1.0);
+  const wBackEven = rOdd > 0.55 ? 1.15 : (rOdd < 0.45 ? 0.90 : 1.0);
+
+  const label = `[v9.0数据自适应动态调参] 连号权重 ${wConsec.toFixed(2)}x, 重号容忍 ${wRepeat.toFixed(2)}x, 热号动量 ${wHot.toFixed(2)}x, 遗漏危险率 ${wHazard.toFixed(2)}x, 三区偏离补偿(${wZ1.toFixed(2)}, ${wZ2.toFixed(2)}, ${wZ3.toFixed(2)})`;
+
+  return {
+    wConsec, wRepeat, wHot, wHazard,
+    wZone: [wZ1, wZ2, wZ3],
+    wBackOdd, wBackEven,
+    label,
+    metrics: { pConsec, muRep, rHot, rWarm, zDist: [z1, z2, z3] }
+  };
+}
+
+function computeAdaptiveSSQWeights(history) {
+  const nWin = history.length;
+  if (nWin < 15) {
+    return {
+      wConsec: 1.0, wRepeat: 1.0, wHot: 1.0, wHazard: 1.0,
+      wZone: [1.0, 1.0, 1.0], wBlueOdd: 1.0, wBlueEven: 1.0,
+      label: "[v9.0默认基准配比] 连号1.0x 重号1.0x 热号1.0x 危险率1.0x 三区(1.0,1.0,1.0)",
+      metrics: {}
+    };
+  }
+
+  // 1. Consecutive pair momentum in last 15
+  const w15 = history.slice(-15);
+  let consecCnt = 0;
+  let repSum = 0;
+  for (let idx = 1; idx < w15.length; idx++) {
+    const cur = new Set(w15[idx].reds);
+    const prev = new Set(w15[idx - 1].reds);
+    let overlap = 0;
+    for (const x of cur) if (prev.has(x)) overlap++;
+    repSum += overlap;
+    const reds = w15[idx].reds;
+    let hasC = false;
+    for (let i = 0; i < reds.length - 1; i++) {
+      if (reds[i + 1] - reds[i] === 1) { hasC = true; break; }
+    }
+    if (hasC) consecCnt++;
+  }
+  const pConsec = consecCnt / (w15.length - 1);
+  const muRep = repSum / (w15.length - 1);
+  const wConsec = Math.max(0.85, Math.min(1.25, 1.0 + 0.85 * (pConsec - 0.648)));
+  const wRepeat = Math.max(0.80, Math.min(1.25, 1.0 + 0.35 * (muRep - 1.083)));
+
+  // 2. Zone distribution in last 15 (1-11, 12-22, 23-33)
+  let z1 = 0, z2 = 0, z3 = 0;
+  for (const d of w15) {
+    for (const x of d.reds) {
+      if (x <= 11) z1++;
+      else if (x <= 22) z2++;
+      else z3++;
+    }
+  }
+  const wZ1 = Math.max(0.90, Math.min(1.15, 1.0 + 0.015 * (30 - z1)));
+  const wZ2 = Math.max(0.90, Math.min(1.15, 1.0 + 0.015 * (30 - z2)));
+  const wZ3 = Math.max(0.90, Math.min(1.15, 1.0 + 0.015 * (30 - z3)));
+
+  // 3. Hot vs Omission Hazard in last 10 draws
+  let hotCnt = 0, warmCnt = 0, totalReds = 0;
+  for (let i = Math.max(0, nWin - 10); i < nWin; i++) {
+    const curR = history[i].reds;
+    const prevs = history.slice(0, i);
+    for (const n of curR) {
+      let gap = 0;
+      for (let j = prevs.length - 1; j >= 0; j--) {
+        if (prevs[j].reds.includes(n)) break;
+        gap++;
+      }
+      if (gap <= 2) hotCnt++;
+      else if (gap >= 3 && gap <= 6) warmCnt++;
+      totalReds++;
+    }
+  }
+  const rHot = totalReds > 0 ? hotCnt / totalReds : 0.41;
+  const rWarm = totalReds > 0 ? warmCnt / totalReds : 0.40;
+  const wHot = Math.max(0.85, Math.min(1.25, 1.0 + 0.75 * (rHot - 0.41)));
+  const wHazard = Math.max(0.85, Math.min(1.25, 1.0 + 0.75 * (rWarm - 0.40)));
+
+  // 4. Blue Parity in last 12
+  const w12 = history.slice(-12);
+  let blueOdd = 0;
+  for (const d of w12) {
+    if (d.blue % 2 === 1) blueOdd++;
+  }
+  const wBlueOdd = blueOdd <= 4 ? 1.15 : (blueOdd >= 8 ? 0.90 : 1.0);
+  const wBlueEven = blueOdd >= 8 ? 1.15 : (blueOdd <= 4 ? 0.90 : 1.0);
+
+  const label = `[v9.0数据自适应动态调参] 连号权重 ${wConsec.toFixed(2)}x, 重号容忍 ${wRepeat.toFixed(2)}x, 热号动量 ${wHot.toFixed(2)}x, 遗漏危险率 ${wHazard.toFixed(2)}x, 三区偏离补偿(${wZ1.toFixed(2)}, ${wZ2.toFixed(2)}, ${wZ3.toFixed(2)})`;
+
+  return {
+    wConsec, wRepeat, wHot, wHazard,
+    wZone: [wZ1, wZ2, wZ3],
+    wBlueOdd, wBlueEven,
+    label,
+    metrics: { pConsec, muRep, rHot, rWarm, zDist: [z1, z2, z3] }
+  };
+}
+
 async function handleDLTRecommend(env) {
   let lastDrawNum = "26126";
   let history = [];
@@ -3599,6 +3777,9 @@ async function handleDLTRecommend(env) {
   const last1F = new Set(nWin >= 1 ? history[nWin - 1].front : [12, 13, 19, 22, 29]);
   const last2F = new Set(nWin >= 2 ? history[nWin - 2].front : []);
   const last1B = new Set(nWin >= 1 ? history[nWin - 1].back : [3, 8]);
+
+  // Compute Data-Adaptive Dynamic Weights
+  const adapt = computeAdaptiveDLTWeights(history);
 
   const f6 = {}, f15 = {}, f35 = {}, f90 = {}, expF = {}, omF = {}, trans1 = {}, trans2 = {}, knnF = {};
   for (let i = 1; i <= 35; i++) {
@@ -3671,7 +3852,7 @@ async function handleDLTRecommend(env) {
     for (let idx = nWin - 1; idx >= 0; idx--) {
       const fs = history[idx].front;
       if (fs.includes(a) && fs.includes(a + 1)) break;
-      g++;
+      gap++;
     }
     cpOm[`${a}_${a + 1}`] = g;
   }
@@ -3708,8 +3889,8 @@ async function handleDLTRecommend(env) {
   const frontScores = {};
   for (let n = 1; n <= 35; n++) {
     let s = 0;
-    s += (expF[n] / maxExp) * 3.2;
-    s += (f15[n] / 15.0) * 2.4;
+    s += (expF[n] / maxExp) * 3.2 * adapt.wHot;
+    s += (f15[n] / 15.0) * 2.4 * adapt.wHot;
     s += (f35[n] / 35.0) * 2.0;
     s += (f90[n] / 90.0) * 1.2;
     s += (trans1[n] / maxT1) * 2.5;
@@ -3717,22 +3898,25 @@ async function handleDLTRecommend(env) {
     s += (knnF[n] / maxKnn) * 1.8;
 
     const om = omF[n];
-    if (om >= 2 && om <= 6) s += 1.25;
-    else if (om === 7 || om === 8) s += 0.85;
-    else if (om === 9 || om === 10 || om === 13 || om === 15) s += 0.95;
-    else if (om === 11 || om === 12 || om === 14) s += 0.45;
-    else if (om >= 16 && om <= 20) s += 0.85;
-    else if (om >= 21) s += 0.35;
-    else if (om === 1) s += 0.55;
-    else if (om === 0) s += f6[n] <= 2 ? 0.45 : -0.45;
+    if (om >= 2 && om <= 6) s += 1.25 * adapt.wHazard;
+    else if (om === 7 || om === 8) s += 0.85 * adapt.wHazard;
+    else if (om === 9 || om === 10 || om === 13 || om === 15) s += 0.95 * adapt.wHazard;
+    else if (om === 11 || om === 12 || om === 14) s += 0.45 * adapt.wHazard;
+    else if (om >= 16 && om <= 20) s += 0.85 * adapt.wHazard;
+    else if (om >= 21) s += 0.35 * adapt.wHazard;
+    else if (om === 1) s += 0.55 * adapt.wHazard;
+    else if (om === 0) s += (f6[n] <= 2 ? 0.45 : -0.45) * adapt.wRepeat;
 
     if (last1F.has(n - 1) || last1F.has(n + 1)) s += 0.75;
     if ((last1F.has(n - 1) && last2F.has(n - 2)) || (last1F.has(n + 1) && last2F.has(n + 2))) s += 0.65;
     if ((tailFreq[n % 10] || 0) >= 3) s += 0.25;
     if (n >= 12 && n <= 29) s += 0.35;
     let bestAdj = 0;
-    if (n > 1) bestAdj = Math.max(bestAdj, (consecCo[`${n - 1}_${n}`] || 0) * 0.12);
-    if (n < 35) bestAdj = Math.max(bestAdj, (consecCo[`${n}_${n + 1}`] || 0) * 0.12);
+    if (n > 1) bestAdj = Math.max(bestAdj, (consecCo[`${n - 1}_${n}`] || 0) * 0.12 * adapt.wConsec);
+    if (n < 35) bestAdj = Math.max(bestAdj, (consecCo[`${n}_${n + 1}`] || 0) * 0.12 * adapt.wConsec);
+
+    const zIdx = n <= 12 ? 0 : (n <= 24 ? 1 : 2);
+    s *= adapt.wZone[zIdx];
     frontScores[n] = s + bestAdj;
   }
 
@@ -3780,13 +3964,13 @@ async function handleDLTRecommend(env) {
       if (b - a === 1) {
         consec++;
         const pk = `${a}_${b}`;
-        consecBonus += (consecCo[pk] || 0) * 0.15;
+        consecBonus += (consecCo[pk] || 0) * 0.15 * adapt.wConsec;
         const gcp = cpOm[pk] !== undefined ? cpOm[pk] : 999;
         if (gcp <= 9 || (gcp >= 25 && gcp <= 34)) consecBonus += 0.25;
         if (last1F.has(a - 1) && last1F.has(b + 1)) consecBonus -= 0.35;
       }
     }
-    if (consec >= 1 && consec <= 2) sc += 0.90 + consecBonus;
+    if (consec >= 1 && consec <= 2) sc += (0.90 + consecBonus) * adapt.wConsec;
 
     const tails = {};
     for (const x of sf8) tails[x % 10] = (tails[x % 10] || 0) + 1;
@@ -3794,8 +3978,8 @@ async function handleDLTRecommend(env) {
     if (sameTails >= 1 && sameTails <= 3) sc += 0.60;
 
     const rep = sf8.filter(x => last1F.has(x)).length;
-    if (rep >= 1 && rep <= 2) sc += 0.70;
-    else if (rep >= 4) sc -= 1.2;
+    if (rep >= 1 && rep <= 2) sc += 0.70 * adapt.wRepeat;
+    else if (rep >= 4) sc -= 1.2 * (2.0 - adapt.wRepeat);
 
     const roads = [0, 1, 2].map(r => sf8.filter(x => x % 3 === r).length);
     if (Math.min(...roads) >= 2) sc += 0.50;
@@ -3825,7 +4009,7 @@ async function handleDLTRecommend(env) {
         if (Math.abs(n - c) === 1) {
           const otherSide = n - (c - n);
           if (!currSet.includes(otherSide)) {
-            sc += 0.45 + (consecCo[k] || 0) * 0.12;
+            sc += (0.45 + (consecCo[k] || 0) * 0.12) * adapt.wConsec;
           }
         }
       }
@@ -3893,6 +4077,11 @@ async function handleDLTRecommend(env) {
     bs += bf10[b] * 0.45 + bf25[b] * 0.45 + bf60[b] * 0.25;
     bs += bTrans[b] * 0.35 + (knnB[b] || 0) * 0.25;
     if (last1B.has(b - 1) || last1B.has(b + 1)) bs += 0.45;
+
+    // Apply adaptive back parity
+    if (b % 2 === 1) bs *= adapt.wBackOdd;
+    else bs *= adapt.wBackEven;
+
     backScores[b] = bs;
   }
 
@@ -3947,7 +4136,7 @@ async function handleDLTRecommend(env) {
         nextDraw,
         nowStr,
         1540.0,
-        "dlt-v8.0-math-consec",
+        "dlt-v9.0-adaptive",
         baseFront.join(","),
         front11.join(","),
         baseBack.join(","),
@@ -3956,16 +4145,21 @@ async function handleDLTRecommend(env) {
         baseBack.join(" "),
         2,
         singlesDetail,
-        `[v8.0数学危险率校准与二连号强化模型] 前后区严格去重零重复；前区融合多周期指数衰减、马尔可夫转移、KNN相似与经验Hazard危险率、2连号遗漏协同（核心胆码${baseFront.join(",")}）；后区排斥前区占号并结合二项遗漏回补主防${baseBack.join(",")}。`,
-        "v8.0",
+        `${adapt.label}。前后区严格去重零重复；前区融合多周期指数衰减、马尔可夫转移、KNN相似与经验Hazard危险率、2连号遗漏协同（核心胆码${baseFront.join(",")}）；后区排斥前区占号并结合二项遗漏回补主防${baseBack.join(",")}。`,
+        "v9.0",
         nowStr
       ).run();
+
+      await env.DB.prepare(`
+        INSERT OR REPLACE INTO settings (key, value, updated_at)
+        VALUES ('dlt.adaptive_weights', ?, datetime('now'))
+      `).bind(JSON.stringify(adapt)).run();
     } catch (e) {
       console.error("Failed to store dlt_plans:", e);
     }
   }
 
-  const summaryText = `第 ${nextDraw}期预测\n 8+2:  前区 ${front8.join(",")}，后区 ${baseBack.join(",")}，成本 112 元\n10+2: 前区 ${front10.join(",")}，后区 ${baseBack.join(",")}，成本 504 元\n11+2: 前区 ${front11.join(",")}，后区 ${baseBack.join(",")}，成本 924 元`;
+  const summaryText = `第 ${nextDraw} 期预测\n${adapt.label}\n 8+2:  前区 ${front8.join(",")}，后区 ${baseBack.join(",")}，成本 112 元\n10+2: 前区 ${front10.join(",")}，后区 ${baseBack.join(",")}，成本 504 元\n11+2: 前区 ${front11.join(",")}，后区 ${baseBack.join(",")}，成本 924 元`;
 
   return {
     ok: true,
@@ -3974,6 +4168,7 @@ async function handleDLTRecommend(env) {
     front10,
     front11,
     baseBack,
+    adaptive_weights: adapt,
     summary_text: summaryText
   };
 }
@@ -4003,6 +4198,9 @@ async function handleCPPredict(env) {
   const last1 = new Set(nWin >= 1 ? history[nWin - 1].reds : [2, 5, 14, 18, 24, 28]);
   const last2 = new Set(nWin >= 2 ? history[nWin - 2].reds : []);
   const lastBlue = nWin >= 1 ? history[nWin - 1].blue : 3;
+
+  // Compute Data-Adaptive Dynamic Weights
+  const adapt = computeAdaptiveSSQWeights(history);
 
   const rc = {}, sc = {}, om = {}, scores = {};
   for (let i = 1; i <= 33; i++) {
@@ -4041,19 +4239,21 @@ async function handleCPPredict(env) {
   }
 
   for (let n = 1; n <= 33; n++) {
-    let s = rc[n] * 1.0 + sc[n] * 0.5;
-    if (om[n] >= 3 && om[n] <= 6) s += 0.80;
-    else if (om[n] === 1) s += 0.48;
-    else if (om[n] === 7) s += 0.35;
+    let s = (rc[n] * 1.0 + sc[n] * 0.5) * adapt.wHot;
+    if (om[n] >= 3 && om[n] <= 6) s += 0.80 * adapt.wHazard;
+    else if (om[n] === 1) s += 0.48 * adapt.wHazard;
+    else if (om[n] === 7) s += 0.35 * adapt.wHazard;
     let bestAdj = 0;
     const pairs = (n > 1 ? [[n - 1, n]] : []).concat(n < 33 ? [[n, n + 1]] : []);
     for (const [a, b] of pairs) {
-      let ps = (consecCo[`${a}_${b}`] || 0) * 0.08;
+      let ps = (consecCo[`${a}_${b}`] || 0) * 0.08 * adapt.wConsec;
       if ((last1.has(a - 1) || last1.has(b + 1)) && (last2.has(a) || last2.has(b))) {
         ps += 0.15;
       }
       if (ps > bestAdj) bestAdj = ps;
     }
+    const zIdx = n <= 11 ? 0 : (n <= 22 ? 1 : 2);
+    s *= adapt.wZone[zIdx];
     scores[n] = s + bestAdj;
   }
 
@@ -4077,7 +4277,7 @@ async function handleCPPredict(env) {
         if (Math.abs(n - c) === 1) {
           const otherSide = n - (c - n);
           if (!curr.includes(otherSide)) {
-            let cb = 0.40 + (consecCo[k] || 0) * 0.15;
+            let cb = (0.40 + (consecCo[k] || 0) * 0.15) * adapt.wConsec;
             const a = Math.min(n, c);
             const b = Math.max(n, c);
             if ((last1.has(a - 1) || last1.has(b + 1)) && (last2.has(a) || last2.has(b))) {
@@ -4148,6 +4348,11 @@ async function handleCPPredict(env) {
     bs += (bPar[b % 2] / parSum) * 0.85;
     bs += ((knnB[b] || 0) / maxKb) * 0.95;
     if (Math.abs(b - lastBlue) >= 2 && Math.abs(b - lastBlue) <= 9) bs += 0.35;
+
+    // Apply blue adaptive parity
+    if (b % 2 === 1) bs *= adapt.wBlueOdd;
+    else bs *= adapt.wBlueEven;
+
     bScores[b] = bs;
   }
 
@@ -4188,19 +4393,26 @@ async function handleCPPredict(env) {
           sample_reds: [p.reds],
           blues: bestBlue,
           bet_count: p.cost / 2,
-          cost: p.cost
+          cost: p.cost,
+          adaptive_label: adapt.label,
+          adaptive_weights: adapt.metrics
         });
         await env.DB.prepare(`
           INSERT OR REPLACE INTO cp_prediction_plans (
             issue_code, strategy_version, plan_type, bet_type, budget, ticket_count,
             bet_count, cost, blues, summary_json, status, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'predicted', datetime('now'), datetime('now'))
-        `).bind(nextIssue, "cp-v8.0", p.type, `${p.count}红+1蓝复式`, p.cost, 1, p.cost / 2, p.cost, bestBlue, summaryJson).run();
+        `).bind(nextIssue, "cp-v9.0-adaptive", p.type, `${p.count}红+1蓝复式`, p.cost, 1, p.cost / 2, p.cost, bestBlue, summaryJson).run();
       }
+
+      await env.DB.prepare(`
+        INSERT OR REPLACE INTO settings (key, value, updated_at)
+        VALUES ('ssq.adaptive_weights', ?, datetime('now'))
+      `).bind(JSON.stringify(adapt)).run();
     } catch (_) {}
   }
 
-  const summaryText = `第 ${nextIssue} 期预测\n 8+1:  红球 ${reds8.join(",")}，蓝球 ${bestBlue}，成本 56 元\n 9+1:  红球 ${reds9.join(",")}，蓝球 ${bestBlue}，成本 168 元\n10+1: 红球 ${reds10.join(",")}，蓝球 ${bestBlue}，成本 420 元\n11+1: 红球 ${reds11.join(",")}，蓝球 ${bestBlue}，成本 924 元`;
+  const summaryText = `第 ${nextIssue} 期预测\n${adapt.label}\n 8+1:  红球 ${reds8.join(",")}，蓝球 ${bestBlue}，成本 56 元\n 9+1:  红球 ${reds9.join(",")}，蓝球 ${bestBlue}，成本 168 元\n10+1: 红球 ${reds10.join(",")}，蓝球 ${bestBlue}，成本 420 元\n11+1: 红球 ${reds11.join(",")}，蓝球 ${bestBlue}，成本 924 元`;
 
   return {
     ok: true,
@@ -4210,6 +4422,7 @@ async function handleCPPredict(env) {
     reds10,
     reds11,
     blue: bestBlue,
+    adaptive_weights: adapt,
     summary_text: summaryText
   };
 }
@@ -4349,10 +4562,20 @@ async function handleCPCheckResult(env) {
     lines.push(`中奖金额：${k1000Bonus}元`);
   }
 
+  let autoPredText = "";
+  try {
+    const nextPred = await handleCPPredict(env);
+    if (nextPred && nextPred.summary_text) {
+      autoPredText = `\n\n【最新数据自适应调优与下期推荐】\n${nextPred.summary_text}`;
+    }
+  } catch (e) {
+    console.error("Auto-regenerate SSQ prediction failed:", e);
+  }
+
   return {
     ok: true,
     issue_code: issueCode,
-    summary_text: lines.join("\n")
+    summary_text: lines.join("\n") + autoPredText
   };
 }
 
@@ -4484,10 +4707,20 @@ async function handleDLTCheckResult(env) {
   lines.push(`\n11+2: 前区 ${front11.join(",")}，后区 ${baseBack.join(",")}，成本 924 元`);
   lines.push(`中奖金额：${bonus11}元`);
 
+  let autoRecText = "";
+  try {
+    const nextRec = await handleDLTRecommend(env);
+    if (nextRec && nextRec.summary_text) {
+      autoRecText = `\n\n【最新数据自适应调优与下期推荐】\n${nextRec.summary_text}`;
+    }
+  } catch (e) {
+    console.error("Auto-regenerate DLT recommendation failed:", e);
+  }
+
   return {
     ok: true,
     draw_num: drawNum,
-    summary_text: lines.join("\n")
+    summary_text: lines.join("\n") + autoRecText
   };
 }
 
@@ -4570,13 +4803,23 @@ async function fetchSSQFromCWL(env) {
     } catch (_) {}
   }
 
+  let autoPredText = "";
+  try {
+    const nextPred = await handleCPPredict(env);
+    if (nextPred && nextPred.summary_text) {
+      autoPredText = `\n\n【最新数据自适应调优与下期推荐】\n${nextPred.summary_text}`;
+    }
+  } catch (e) {
+    console.error("Auto-regenerate SSQ prediction failed:", e);
+  }
+
   return {
     ok: true,
     mode: "latest",
     inserted,
     db_total: countRow ? countRow.count : 3488,
     last_sync_time: nowISO,
-    summary_text: `双色球开奖网络同步完成！成功抓取 ${inserted} 期最新数据，库内共 ${countRow ? countRow.count : 3488} 期。最新第 ${latestRow ? latestRow.issue_code : ""} 期 (${latestRow ? latestRow.draw_date : ""})`
+    summary_text: `双色球开奖网络同步完成！成功抓取 ${inserted} 期最新数据，库内共 ${countRow ? countRow.count : 3488} 期。最新第 ${latestRow ? latestRow.issue_code : ""} 期 (${latestRow ? latestRow.draw_date : ""})${autoPredText}`
   };
 }
 
@@ -4659,13 +4902,23 @@ async function fetchDLTFromSporttery(env) {
     } catch (_) {}
   }
 
+  let autoRecText = "";
+  try {
+    const nextRec = await handleDLTRecommend(env);
+    if (nextRec && nextRec.summary_text) {
+      autoRecText = `\n\n【最新数据自适应调优与下期推荐】\n${nextRec.summary_text}`;
+    }
+  } catch (e) {
+    console.error("Auto-regenerate DLT recommendation failed:", e);
+  }
+
   return {
     ok: true,
     mode: "latest",
     inserted,
     db_total: countRow ? countRow.count : 2908,
     last_sync_time: dltNowISO,
-    summary_text: `超级大乐透开奖网络同步完成！成功抓取 ${inserted} 期最新数据，库内共 ${countRow ? countRow.count : 2908} 期。最新第 ${latestRow ? latestRow.draw_num : ""} 期 (${latestRow ? latestRow.draw_time : ""})`
+    summary_text: `超级大乐透开奖网络同步完成！成功抓取 ${inserted} 期最新数据，库内共 ${countRow ? countRow.count : 2908} 期。最新第 ${latestRow ? latestRow.draw_num : ""} 期 (${latestRow ? latestRow.draw_time : ""})${autoRecText}`
   };
 }
 

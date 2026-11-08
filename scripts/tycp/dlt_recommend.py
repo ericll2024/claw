@@ -63,6 +63,73 @@ def load_history_from_db(db_path=None):
         return []
 
 
+def compute_adaptive_dlt_weights(history):
+    n_win = len(history)
+    if n_win < 15:
+        return {
+            'w_consec': 1.0, 'w_repeat': 1.0, 'w_hot': 1.0, 'w_hazard': 1.0,
+            'w_zone': [1.0, 1.0, 1.0], 'w_back_odd': 1.0, 'w_back_even': 1.0,
+            'label': '[v9.0默认基准配比] 连号1.0x 重号1.0x 热号1.0x 危险率1.0x 三区(1.0,1.0,1.0)',
+            'metrics': {}
+        }
+    w15 = history[-15:]
+    consec_cnt = 0
+    rep_sum = 0
+    for idx in range(1, len(w15)):
+        cur = set(w15[idx]['front'])
+        prev = set(w15[idx - 1]['front'])
+        rep_sum += len(cur & prev)
+        fs = w15[idx]['front']
+        if any(fs[i + 1] - fs[i] == 1 for i in range(len(fs) - 1)):
+            consec_cnt += 1
+    p_consec = consec_cnt / (len(w15) - 1)
+    mu_rep = rep_sum / (len(w15) - 1)
+    w_consec = max(0.85, min(1.25, 1.0 + 0.80 * (p_consec - 0.493)))
+    w_repeat = max(0.80, min(1.25, 1.0 + 0.40 * (mu_rep - 0.727)))
+
+    z1 = sum(1 for d in w15 for x in d['front'] if 1 <= x <= 12)
+    z2 = sum(1 for d in w15 for x in d['front'] if 13 <= x <= 24)
+    z3 = sum(1 for d in w15 for x in d['front'] if 25 <= x <= 35)
+    w_z1 = max(0.90, min(1.15, 1.0 + 0.015 * (25.7 - z1)))
+    w_z2 = max(0.90, min(1.15, 1.0 + 0.015 * (25.7 - z2)))
+    w_z3 = max(0.90, min(1.15, 1.0 + 0.015 * (23.6 - z3)))
+
+    hot_cnt = 0
+    warm_cnt = 0
+    total_front = 0
+    for i in range(max(0, n_win - 10), n_win):
+        cur_f = history[i]['front']
+        prevs = history[:i]
+        for n in cur_f:
+            gap = 0
+            for pd in reversed(prevs):
+                if n in pd['front']: break
+                gap += 1
+            if gap <= 2: hot_cnt += 1
+            elif 3 <= gap <= 6: warm_cnt += 1
+            total_front += 1
+    r_hot = hot_cnt / total_front if total_front > 0 else 0.36
+    r_warm = warm_cnt / total_front if total_front > 0 else 0.42
+    w_hot = max(0.85, min(1.25, 1.0 + 0.80 * (r_hot - 0.36)))
+    w_hazard = max(0.85, min(1.25, 1.0 + 0.80 * (r_warm - 0.42)))
+
+    w12 = history[-12:]
+    back_odd = sum(1 for d in w12 for b in d['back'] if b % 2 == 1)
+    total_back = sum(len(d['back']) for d in w12)
+    r_odd = back_odd / total_back if total_back > 0 else 0.5
+    w_back_odd = 1.15 if r_odd < 0.45 else (0.90 if r_odd > 0.55 else 1.0)
+    w_back_even = 1.15 if r_odd > 0.55 else (0.90 if r_odd < 0.45 else 1.0)
+
+    label = f"[v9.0数据自适应动态调参] 连号权重 {w_consec:.2f}x, 重号容忍 {w_repeat:.2f}x, 热号动量 {w_hot:.2f}x, 遗漏危险率 {w_hazard:.2f}x, 三区偏离补偿({w_z1:.2f}, {w_z2:.2f}, {w_z3:.2f})"
+    return {
+        'w_consec': w_consec, 'w_repeat': w_repeat, 'w_hot': w_hot, 'w_hazard': w_hazard,
+        'w_zone': [w_z1, w_z2, w_z3],
+        'w_back_odd': w_back_odd, 'w_back_even': w_back_even,
+        'label': label,
+        'metrics': {'p_consec': p_consec, 'mu_rep': mu_rep, 'r_hot': r_hot, 'r_warm': r_warm}
+    }
+
+
 def compute_dynamic_pools_v6(history):
     if len(history) < 30:
         return DEFAULT_FRONT_POOL, DEFAULT_BACK_POOL, None
@@ -71,6 +138,8 @@ def compute_dynamic_pools_v6(history):
     last1_f = set(window[-1]['front'])
     last2_f = set(window[-2]['front']) if n_win >= 2 else set()
     last1_b = set(window[-1]['back'])
+
+    adapt = compute_adaptive_dlt_weights(history)
 
     f6, f15, f35, f90 = Counter(), Counter(), Counter(), Counter()
     exp_f = {i: 0.0 for i in range(1, 36)}
@@ -151,24 +220,26 @@ def compute_dynamic_pools_v6(history):
 
     front_scores = {}
     for n in range(1, 36):
-        s = (exp_f[n] / max_exp) * 3.2 + (f15[n] / 15.0) * 2.4 + (f35[n] / 35.0) * 2.0 + (f90[n] / 90.0) * 1.2
+        s = (exp_f[n] / max_exp) * 3.2 * adapt['w_hot'] + (f15[n] / 15.0) * 2.4 * adapt['w_hot'] + (f35[n] / 35.0) * 2.0 + (f90[n] / 90.0) * 1.2
         s += (trans1[n] / max_t1) * 2.5 + (trans2[n] / max_t2) * 1.0 + (knn_f[n] / max_knn) * 1.8
         om = om_f[n]
-        if 2 <= om <= 6: s += 1.25
-        elif om in (7, 8): s += 0.85
-        elif om in (9, 10, 13, 15): s += 0.95
-        elif om in (11, 12, 14): s += 0.45
-        elif 16 <= om <= 20: s += 0.85
-        elif om >= 21: s += 0.35
-        elif om == 1: s += 0.55
-        elif om == 0: s += 0.45 if f6[n] <= 2 else -0.45
+        if 2 <= om <= 6: s += 1.25 * adapt['w_hazard']
+        elif om in (7, 8): s += 0.85 * adapt['w_hazard']
+        elif om in (9, 10, 13, 15): s += 0.95 * adapt['w_hazard']
+        elif om in (11, 12, 14): s += 0.45 * adapt['w_hazard']
+        elif 16 <= om <= 20: s += 0.85 * adapt['w_hazard']
+        elif om >= 21: s += 0.35 * adapt['w_hazard']
+        elif om == 1: s += 0.55 * adapt['w_hazard']
+        elif om == 0: s += (0.45 if f6[n] <= 2 else -0.45) * adapt['w_repeat']
         if (n - 1 in last1_f) or (n + 1 in last1_f): s += 0.75
         if ((n - 1 in last1_f and n - 2 in last2_f) or (n + 1 in last1_f and n + 2 in last2_f)): s += 0.65
         if tail_freq[n % 10] >= 3: s += 0.25
         if 12 <= n <= 29: s += 0.35
         best_adj = 0.0
-        if n > 1: best_adj = max(best_adj, consec_co[(n - 1, n)] * 0.12)
-        if n < 35: best_adj = max(best_adj, consec_co[(n, n + 1)] * 0.12)
+        if n > 1: best_adj = max(best_adj, consec_co[(n - 1, n)] * 0.12 * adapt['w_consec'])
+        if n < 35: best_adj = max(best_adj, consec_co[(n, n + 1)] * 0.12 * adapt['w_consec'])
+        z_idx = 0 if n <= 12 else (1 if n <= 24 else 2)
+        s *= adapt['w_zone'][z_idx]
         front_scores[n] = s + best_adj
 
     z1 = sorted(range(1, 13), key=lambda x: -front_scores[x])
@@ -199,23 +270,25 @@ def compute_dynamic_pools_v6(history):
             sc += co_f[(min(a, b), max(a, b))] * 0.08
         s_f8 = sorted(f8_c)
         consec_pairs = [(a, b) for a, b in zip(s_f8, s_f8[1:]) if b - a == 1]
+        consec_bonus = 0.0
         if 1 <= len(consec_pairs) <= 2:
-            sc += 0.90 + sum(consec_co[cp] * 0.15 for cp in consec_pairs)
+            consec_bonus = sum(consec_co[cp] * 0.15 * adapt['w_consec'] for cp in consec_pairs)
             for a, b in consec_pairs:
                 gcp = cp_om.get((a, b), 999)
                 if gcp <= 9 or (25 <= gcp <= 34):
-                    sc += 0.25
+                    consec_bonus += 0.25
                 if ((a - 1) in last1_f) and ((b + 1) in last1_f):
-                    sc -= 0.35
+                    consec_bonus -= 0.35
+            sc += (0.90 + consec_bonus) * adapt['w_consec']
         tails = Counter(x % 10 for x in f8_c)
         same_tails = sum(1 for v in tails.values() if v >= 2)
         if 1 <= same_tails <= 3:
             sc += 0.60
         rep = len(set(f8_c) & last1_f)
         if 1 <= rep <= 2:
-            sc += 0.70
+            sc += 0.70 * adapt['w_repeat']
         elif rep >= 4:
-            sc -= 1.2
+            sc -= 1.2 * (2.0 - adapt['w_repeat'])
         roads = [sum(1 for x in f8_c if x % 3 == r) for r in range(3)]
         if min(roads) >= 2:
             sc += 0.50
@@ -239,7 +312,7 @@ def compute_dynamic_pools_v6(history):
                 if abs(n - c) == 1:
                     other_side = n - (c - n)
                     if other_side not in curr_set:
-                        sc += 0.45 + consec_co[pair] * 0.12
+                        sc += (0.45 + consec_co[pair] * 0.12) * adapt['w_consec']
             n_z = 0 if n <= 12 else (1 if n <= 24 else 2)
             if n_z == min_z:
                 sc += 0.45
@@ -290,6 +363,10 @@ def compute_dynamic_pools_v6(history):
         bs += b_trans[b] * 0.35 + knn_b[b] * 0.25
         if (b - 1 in last1_b) or (b + 1 in last1_b):
             bs += 0.45
+        if b % 2 == 1:
+            bs *= adapt['w_back_odd']
+        else:
+            bs *= adapt['w_back_even']
         back_scores[b] = bs
 
     f11_set = set(f11)
@@ -318,6 +395,9 @@ def compute_dynamic_pools_v6(history):
         'front_11': fmt(f11),
         'ranked_fronts': fmt(front_pool_15),
         'ranked_backs': fmt(back_pool_4),
+        'strategy_model': 'dlt-v9.0-adaptive',
+        'version': 'v9.0',
+        'adaptive_weights': adapt
     }
     return front_pool_15, back_pool_4, v6_bundles
 

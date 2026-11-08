@@ -941,6 +941,71 @@ def target_combo_bonus(combo, target_profile):
     return min(bonus, 2.6)
 
 
+def compute_adaptive_ssq_weights(history):
+    n_win = len(history)
+    if n_win < 15:
+        return {
+            'w_consec': 1.0, 'w_repeat': 1.0, 'w_hot': 1.0, 'w_hazard': 1.0,
+            'w_zone': [1.0, 1.0, 1.0], 'w_blue_odd': 1.0, 'w_blue_even': 1.0,
+            'label': '[v9.0默认基准配比] 连号1.0x 重号1.0x 热号1.0x 危险率1.0x 三区(1.0,1.0,1.0)',
+            'metrics': {}
+        }
+    w15 = history[-15:]
+    consec_cnt = 0
+    rep_sum = 0
+    for idx in range(1, len(w15)):
+        cur = set(w15[idx]['reds'])
+        prev = set(w15[idx - 1]['reds'])
+        rep_sum += len(cur & prev)
+        reds = w15[idx]['reds']
+        if any(reds[i + 1] - reds[i] == 1 for i in range(len(reds) - 1)):
+            consec_cnt += 1
+    p_consec = consec_cnt / (len(w15) - 1)
+    mu_rep = rep_sum / (len(w15) - 1)
+    w_consec = max(0.85, min(1.25, 1.0 + 0.85 * (p_consec - 0.648)))
+    w_repeat = max(0.80, min(1.25, 1.0 + 0.35 * (mu_rep - 1.083)))
+
+    z1 = sum(1 for d in w15 for x in d['reds'] if 1 <= x <= 11)
+    z2 = sum(1 for d in w15 for x in d['reds'] if 12 <= x <= 22)
+    z3 = sum(1 for d in w15 for x in d['reds'] if 23 <= x <= 33)
+    w_z1 = max(0.90, min(1.15, 1.0 + 0.015 * (30 - z1)))
+    w_z2 = max(0.90, min(1.15, 1.0 + 0.015 * (30 - z2)))
+    w_z3 = max(0.90, min(1.15, 1.0 + 0.015 * (30 - z3)))
+
+    hot_cnt = 0
+    warm_cnt = 0
+    total_reds = 0
+    for i in range(max(0, n_win - 10), n_win):
+        cur_r = history[i]['reds']
+        prevs = history[:i]
+        for n in cur_r:
+            gap = 0
+            for pd in reversed(prevs):
+                if n in pd['reds']: break
+                gap += 1
+            if gap <= 2: hot_cnt += 1
+            elif 3 <= gap <= 6: warm_cnt += 1
+            total_reds += 1
+    r_hot = hot_cnt / total_reds if total_reds > 0 else 0.41
+    r_warm = warm_cnt / total_reds if total_reds > 0 else 0.40
+    w_hot = max(0.85, min(1.25, 1.0 + 0.75 * (r_hot - 0.41)))
+    w_hazard = max(0.85, min(1.25, 1.0 + 0.75 * (r_warm - 0.40)))
+
+    w12 = history[-12:]
+    blue_odd = sum(1 for d in w12 if d['blue'] % 2 == 1)
+    w_blue_odd = 1.15 if blue_odd <= 4 else (0.90 if blue_odd >= 8 else 1.0)
+    w_blue_even = 1.15 if blue_odd >= 8 else (0.90 if blue_odd <= 4 else 1.0)
+
+    label = f"[v9.0数据自适应动态调参] 连号权重 {w_consec:.2f}x, 重号容忍 {w_repeat:.2f}x, 热号动量 {w_hot:.2f}x, 遗漏危险率 {w_hazard:.2f}x, 三区偏离补偿({w_z1:.2f}, {w_z2:.2f}, {w_z3:.2f})"
+    return {
+        'w_consec': w_consec, 'w_repeat': w_repeat, 'w_hot': w_hot, 'w_hazard': w_hazard,
+        'w_zone': [w_z1, w_z2, w_z3],
+        'w_blue_odd': w_blue_odd, 'w_blue_even': w_blue_even,
+        'label': label,
+        'metrics': {'p_consec': p_consec, 'mu_rep': mu_rep, 'r_hot': r_hot, 'r_warm': r_warm}
+    }
+
+
 def pick_reds_v6(history):
     w180 = history[-180:] if len(history) >= 180 else history
     recent = history[-65:] if len(history) >= 65 else history
@@ -948,6 +1013,8 @@ def pick_reds_v6(history):
     last1 = set(history[-1]['reds'])
     last2 = set(history[-2]['reds']) if len(history) >= 2 else set()
     last_blue = history[-1]['blue']
+
+    adapt = compute_adaptive_ssq_weights(history)
 
     blue_om = {b: 0 for b in range(1, 17)}
     for b in range(1, 17):
@@ -999,6 +1066,10 @@ def pick_reds_v6(history):
         bs += (knn_b[b] / max_kb) * 0.95
         if 2 <= abs(b - last_blue) <= 9:
             bs += 0.35
+        if b % 2 == 1:
+            bs *= adapt['w_blue_odd']
+        else:
+            bs *= adapt['w_blue_even']
         b_scores[b] = bs
 
     ranked_blues = sorted(range(1, 17), key=lambda b: (-b_scores[b], b))
@@ -1024,20 +1095,22 @@ def pick_reds_v6(history):
 
     scores = {}
     for n in range(1, 34):
-        s = rc[n] * 1.0 + sc[n] * 0.5
+        s = (rc[n] * 1.0 + sc[n] * 0.5) * adapt['w_hot']
         if 3 <= om[n] <= 6:
-            s += 0.80
+            s += 0.80 * adapt['w_hazard']
         elif om[n] == 1:
-            s += 0.48
+            s += 0.48 * adapt['w_hazard']
         elif om[n] == 7:
-            s += 0.35
+            s += 0.35 * adapt['w_hazard']
         best_adj = 0.0
         for pair in ([(n - 1, n)] if n > 1 else []) + ([(n, n + 1)] if n < 33 else []):
             a, b = pair
-            ps = consec_co[pair] * 0.08
+            ps = consec_co[pair] * 0.08 * adapt['w_consec']
             if ((a - 1 in last1) or (b + 1 in last1)) and ((a in last2) or (b in last2)):
                 ps += 0.15
             best_adj = max(best_adj, ps)
+        z_idx = 0 if n <= 11 else (1 if n <= 22 else 2)
+        s *= adapt['w_zone'][z_idx]
         scores[n] = s + best_adj
 
     z1 = sorted(range(1, 12), key=lambda x: (-scores[x], x))
@@ -1056,7 +1129,7 @@ def pick_reds_v6(history):
                 if abs(n - c) == 1:
                     other_side = n - (c - n)
                     if other_side not in curr:
-                        v += 0.40 + consec_co[pair] * 0.15
+                        v += (0.40 + consec_co[pair] * 0.15) * adapt['w_consec']
                         a, b = pair
                         if ((a - 1 in last1) or (b + 1 in last1)) and ((a in last2) or (b in last2)):
                             v += 0.28
@@ -1100,12 +1173,13 @@ def pick_reds_v6(history):
             'candidate_pool': candidate_pool,
             'blue_rank': disjoint_blue_rank,
             'reds8': reds8,
+            'adaptive_weights': adapt,
         },
     }
 
 
 def build_strategy(history, strategy_version):
-    if strategy_version in {'cp-v8.0', 'cp-v8', 'cp-v7.0', 'cp-v7', 'cp-v6.0', 'cp-v6'}:
+    if strategy_version in {'cp-v9.0-adaptive', 'cp-v9.0', 'cp-v9', 'cp-v8.0', 'cp-v8', 'cp-v7.0', 'cp-v7', 'cp-v6.0', 'cp-v6'}:
         return pick_reds_v6(history)
     if strategy_version == 'cp-v5.4':
         return pick_reds_v3(history, single_blue=True, candidate_mode='v5.2')
