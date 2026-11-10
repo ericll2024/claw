@@ -59,7 +59,7 @@ def test_four_plans_keep_single_blue_shapes_and_costs(cp_core):
 
 
 def test_production_strategy_version_is_v54(cp_core):
-    assert cp_core.STRATEGY_VERSION in {"cp-v9.0-adaptive", "cp-v8.0", "cp-v5.4"}
+    assert cp_core.STRATEGY_VERSION == "cp-v9.0-adaptive"
 
 
 def test_v54_maps_to_single_blue_v52_base_selector(monkeypatch):

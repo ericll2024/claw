@@ -4,21 +4,50 @@ export async function onRequest(context) {
   const path = url.pathname;
 
   try {
+    // Reject cross-origin state-changing requests (CSRF protection)
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {
+      const originHeader = request.headers.get("Origin");
+      if (originHeader !== null) {
+        try {
+          if (new URL(originHeader).origin !== url.origin) {
+            return jsonResponse({ error: "Forbidden: Origin mismatch" }, 403);
+          }
+        } catch (_) {
+          return jsonResponse({ error: "Forbidden: Invalid Origin" }, 403);
+        }
+      }
+    }
+
     // 0. Dedicated routes for Builder Reports (supports Telegram direct authorized access & console)
     if (path === "/api/builders/reports" && request.method === "GET") {
       return handleListBuilderReports(request, env, url);
     }
-    if (path === "/api/builders/digest/run" && (request.method === "POST" || request.method === "GET")) {
-      const tokenQuery = (url.searchParams.get("token") || "").trim();
+    if (path === "/api/builders/digest/run") {
+      if (request.method !== "POST") {
+        return jsonResponse({ error: "Method Not Allowed: POST required" }, 405, { Allow: "POST" });
+      }
+      const triggerHeader = (
+        request.headers.get("X-Trigger-Token") ||
+        (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "") ||
+        ""
+      ).trim();
       const authenticated = await isAuth(request, env);
       let authorized = authenticated;
-      if (!authorized && tokenQuery && env.DB) {
-        try {
-          const latestRow = await env.DB.prepare("SELECT token FROM builder_reports ORDER BY date DESC LIMIT 1").first();
-          if (latestRow && latestRow.token && tokenQuery === latestRow.token) authorized = true;
-          const trigRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'builders.trigger_token'").first();
-          if (trigRow && trigRow.value && tokenQuery === trigRow.value) authorized = true;
-        } catch (e) {}
+      if (!authorized && triggerHeader) {
+        const envTrigger = String(env.BUILDERS_TRIGGER_TOKEN || "").trim();
+        if (envTrigger && (await timingSafeEqualStr(triggerHeader, envTrigger))) {
+          authorized = true;
+        }
+        if (!authorized && env.DB) {
+          try {
+            const trigRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'builders.trigger_token'").first();
+            if (trigRow && trigRow.value && (await timingSafeEqualStr(triggerHeader, String(trigRow.value)))) {
+              authorized = true;
+            }
+          } catch (e) {
+            console.error("[builders/digest/run] DB trigger check failed:", e);
+          }
+        }
       }
       if (!authorized) {
         return jsonResponse({ error: "Unauthorized" }, 401);
@@ -31,8 +60,9 @@ export async function onRequest(context) {
       return jsonResponse(res);
     }
     if (path === "/api/internal/translate" && request.method === "POST") {
-      const authHeader = request.headers.get("X-Internal-Token") || "";
-      if (authHeader !== "tc_internal_ai_bridge_v1") {
+      const authHeader = (request.headers.get("X-Internal-Token") || "").trim();
+      const expectedInternal = String((env && env.INTERNAL_AI_TOKEN) || "").trim();
+      if (!expectedInternal || !(await timingSafeEqualStr(authHeader, expectedInternal))) {
         return jsonResponse({ error: "Unauthorized" }, 401);
       }
       try {
@@ -57,10 +87,13 @@ export async function onRequest(context) {
               const zh = res?.choices?.[0]?.message?.content?.trim() || res?.response?.trim();
               if (zh) return zh;
             } catch (e) {
+              console.error("[internal/translate] llama error:", e);
               try {
                 const m2m = await env.AI.run("@cf/meta/m2m100-1.2b", { text: clean, target_lang: "chinese" });
                 if (m2m?.translated_text?.trim()) return m2m.translated_text.trim();
-              } catch (e2) {}
+              } catch (e2) {
+                console.error("[internal/translate] m2m100 error:", e2);
+              }
             }
           }
           return clean;
@@ -71,6 +104,20 @@ export async function onRequest(context) {
         return jsonResponse({ error: String(err) }, 500);
       }
     }
+    if (path.startsWith("/reports/builders/") || path.startsWith("/api/builders/report")) {
+      return handleGetBuilderReport(request, env, path, url);
+    }
+
+    // 1. Auth check
+    const isApiRequest = path.startsWith("/api/");
+    const authenticated = await isAuth(request, env);
+
+    if (isApiRequest && path !== "/api/login" && path !== "/api/login/challenge" && path !== "/api/captcha") {
+      if (!authenticated) {
+        return jsonResponse({ error: "Unauthorized" }, 401);
+      }
+    }
+
     if (path === "/api/debug/translate") {
       const q = url.searchParams.get("q") || "experimenting with a lil personal project: an AI-native macOS dock with custom modes";
       const results = {};
@@ -104,23 +151,10 @@ export async function onRequest(context) {
 
       return jsonResponse(results);
     }
-    if (path.startsWith("/reports/builders/") || path.startsWith("/api/builders/report")) {
-      return handleGetBuilderReport(request, env, path, url);
-    }
-
-    // 1. Auth check
-    const isApiRequest = path.startsWith("/api/");
-    const authenticated = await isAuth(request, env);
-
-    if (isApiRequest && path !== "/api/login" && path !== "/api/login/challenge" && path !== "/api/captcha") {
-      if (!authenticated) {
-        return jsonResponse({ error: "Unauthorized" }, 401);
-      }
-    }
 
     // 2. API Endpoints
     if (path === "/api/captcha" && request.method === "GET") {
-      return handleCaptcha(env);
+      return handleCaptcha(request, env);
     }
 
     if (path === "/api/login/challenge" && request.method === "GET") {
@@ -324,15 +358,69 @@ export async function onRequest(context) {
 
 // --- Helpers ---
 
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin"
+};
+
 function jsonResponse(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
+      ...SECURITY_HEADERS,
       ...headers
     }
   });
+}
+
+async function timingSafeEqualStr(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const enc = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b))
+  ]);
+  const ba = new Uint8Array(da);
+  const bb = new Uint8Array(db);
+  let diff = 0;
+  for (let i = 0; i < 32; i++) diff |= (ba[i] ^ bb[i]);
+  return diff === 0;
+}
+
+function safeHttpUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.toString();
+  } catch (_) {}
+  return "";
+}
+
+let _authTablesEnsured = false;
+async function ensureAuthTables(env) {
+  if (!env || !env.DB || _authTablesEnsured) return;
+  try {
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS auth_sessions (
+      token_hash TEXT PRIMARY KEY,
+      username TEXT NOT NULL DEFAULT '',
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`).run();
+    await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at)`).run();
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS auth_rate_limits (
+      rate_key TEXT PRIMARY KEY,
+      fail_count INTEGER NOT NULL DEFAULT 0,
+      window_start INTEGER NOT NULL DEFAULT 0,
+      locked_until INTEGER NOT NULL DEFAULT 0
+    )`).run();
+    _authTablesEnsured = true;
+  } catch (e) {
+    console.error("[ensureAuthTables] failed:", e);
+  }
 }
 
 const KNOWN_TASK_IDS = new Set([
@@ -498,6 +586,11 @@ async function handleLoginChallenge(request, env) {
   const verifier = await ensurePasswordVerifier(env);
   const parts = passwordHashParts(verifier);
   if (!parts) return jsonResponse({ error: "认证配置无效" }, 503);
+  try {
+    await env.DB.prepare("DELETE FROM settings WHERE key LIKE 'login.challenge.%' AND updated_at < datetime('now', '-5 minutes')").run();
+  } catch (e) {
+    console.error("[loginChallenge] prune failed:", e);
+  }
   const challengeId = `lc_${crypto.randomUUID()}`;
   const challenge = base64Url(crypto.getRandomValues(new Uint8Array(32)));
   await saveSetting(env, `login.challenge.${challengeId}`, JSON.stringify({ purpose, challenge, expires_at: Date.now() + 120000 }));
@@ -513,7 +606,7 @@ async function verifyLoginProof(env, body, purpose, username, captchaId, captcha
   await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(key).run();
   let saved;
   try { saved = JSON.parse(row && row.value ? row.value : "{}"); } catch (_) { return false; }
-  if (saved.purpose !== purpose || saved.challenge !== body.challenge || Number(saved.expires_at) <= Date.now()) return false;
+  if (saved.purpose !== purpose || !(await timingSafeEqualStr(String(saved.challenge || ""), String(body.challenge || ""))) || Number(saved.expires_at) <= Date.now()) return false;
   const verifier = passwordHashParts(await settingValue(env, "login.password_hash"));
   if (!verifier) return false;
   const hmacKey = await crypto.subtle.importKey("raw", verifier.digest, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -531,8 +624,39 @@ async function hashPassword(password) {
   return `pbkdf2_sha256$${iterations}$${base64Url(salt)}$${base64Url(new Uint8Array(bits))}`;
 }
 
-async function handleCaptcha(env) {
-  const code = Math.floor(1000 + Math.random() * 9000).toString();
+async function checkAndBumpCaptchaLimit(env, ip) {
+  if (!env.DB) return true;
+  await ensureAuthTables(env);
+  const key = `captcha:ip:${ip}`;
+  const nowMs = Date.now();
+  const cutoff = nowMs - 5 * 60 * 1000;
+  await env.DB.prepare(`
+    INSERT INTO auth_rate_limits (rate_key, fail_count, window_start, locked_until)
+    VALUES (?, 1, ?, 0)
+    ON CONFLICT(rate_key) DO UPDATE SET
+      fail_count = CASE WHEN auth_rate_limits.window_start < ? THEN 1 ELSE auth_rate_limits.fail_count + 1 END,
+      window_start = CASE WHEN auth_rate_limits.window_start < ? THEN ? ELSE auth_rate_limits.window_start END
+  `).bind(key, nowMs, cutoff, cutoff, nowMs).run();
+  const row = await env.DB.prepare("SELECT fail_count FROM auth_rate_limits WHERE rate_key = ?").bind(key).first();
+  return !row || Number(row.fail_count) <= 20;
+}
+
+async function handleCaptcha(request, env) {
+  const ip = (request && request.headers && request.headers.get("CF-Connecting-IP")) || "unknown";
+  if (env.DB) {
+    const allowed = await checkAndBumpCaptchaLimit(env, ip);
+    if (!allowed) {
+      return jsonResponse({ error: "验证码请求过于频繁，请 5 分钟后再试" }, 429);
+    }
+    try {
+      await env.DB.prepare("DELETE FROM settings WHERE key LIKE 'captcha.%' AND updated_at < datetime('now', '-10 minutes')").run();
+    } catch (e) {
+      console.error("[captcha] prune failed:", e);
+    }
+  }
+  const rnd = new Uint32Array(1);
+  crypto.getRandomValues(rnd);
+  const code = String(1000 + (rnd[0] % 9000));
   const captchaId = `c_${crypto.randomUUID()}`;
   await saveSetting(env, `captcha.${captchaId}`, JSON.stringify({ code, expires_at: Date.now() + 5 * 60 * 1000 }), false);
   const captcha_svg = `<svg width="120" height="40" viewBox="0 0 120 40" xmlns="http://www.w3.org/2000/svg" style="background:#f1f5f9; border: 1px solid #cbd5e1; border-radius:6px; cursor:pointer; user-select:none;">
@@ -547,39 +671,74 @@ async function verifyCaptcha(env, captchaId, code) {
   await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(`captcha.${captchaId}`).run();
   try {
     const saved = JSON.parse(row && row.value ? row.value : "{}");
-    return Number(saved.expires_at) > Date.now() && String(saved.code) === String(code).trim();
+    return Number(saved.expires_at) > Date.now() && (await timingSafeEqualStr(String(saved.code || ""), String(code).trim()));
   } catch (_) {
     return false;
   }
 }
 
-async function loginRateLimited(env, ip) {
-  const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(`login.fail.${ip}`).first();
-  try {
-    const state = JSON.parse(row && row.value ? row.value : "{}");
-    return Number(state.until) > Date.now() && Number(state.count) >= 5;
-  } catch (_) {
-    return false;
+async function loginRateLimited(env, ip, username = "") {
+  if (!env.DB) return false;
+  await ensureAuthTables(env);
+  const nowMs = Date.now();
+  const keys = [`login:ip:${ip}`];
+  if (username) keys.push(`login:user:${username}`);
+  for (const k of keys) {
+    const row = await env.DB.prepare("SELECT locked_until FROM auth_rate_limits WHERE rate_key = ?").bind(k).first();
+    if (row && Number(row.locked_until) > nowMs) return true;
+  }
+  return false;
+}
+
+async function bumpFailureKey(env, rateKey, nowMs) {
+  const cutoff = nowMs - 15 * 60 * 1000;
+  await env.DB.prepare(`
+    INSERT INTO auth_rate_limits (rate_key, fail_count, window_start, locked_until)
+    VALUES (?, 1, ?, 0)
+    ON CONFLICT(rate_key) DO UPDATE SET
+      fail_count = CASE WHEN auth_rate_limits.window_start < ? AND auth_rate_limits.locked_until <= ? THEN 1 ELSE auth_rate_limits.fail_count + 1 END,
+      window_start = CASE WHEN auth_rate_limits.window_start < ? AND auth_rate_limits.locked_until <= ? THEN ? ELSE auth_rate_limits.window_start END,
+      locked_until = CASE
+        WHEN (CASE WHEN auth_rate_limits.window_start < ? AND auth_rate_limits.locked_until <= ? THEN 1 ELSE auth_rate_limits.fail_count + 1 END) >= 8 THEN ? + 3600000
+        WHEN (CASE WHEN auth_rate_limits.window_start < ? AND auth_rate_limits.locked_until <= ? THEN 1 ELSE auth_rate_limits.fail_count + 1 END) = 7 THEN ? + 1800000
+        WHEN (CASE WHEN auth_rate_limits.window_start < ? AND auth_rate_limits.locked_until <= ? THEN 1 ELSE auth_rate_limits.fail_count + 1 END) = 6 THEN ? + 900000
+        WHEN (CASE WHEN auth_rate_limits.window_start < ? AND auth_rate_limits.locked_until <= ? THEN 1 ELSE auth_rate_limits.fail_count + 1 END) = 5 THEN ? + 300000
+        ELSE auth_rate_limits.locked_until
+      END
+  `).bind(
+    rateKey, nowMs,
+    cutoff, nowMs,
+    cutoff, nowMs, nowMs,
+    cutoff, nowMs, nowMs,
+    cutoff, nowMs, nowMs,
+    cutoff, nowMs, nowMs,
+    cutoff, nowMs, nowMs
+  ).run();
+}
+
+async function recordLoginFailure(env, ip, username = "") {
+  if (!env.DB) return;
+  await ensureAuthTables(env);
+  const nowMs = Date.now();
+  await bumpFailureKey(env, `login:ip:${ip}`, nowMs);
+  if (username) {
+    await bumpFailureKey(env, `login:user:${username}`, nowMs);
   }
 }
 
-async function recordLoginFailure(env, ip) {
-  const key = `login.fail.${ip}`;
-  const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
-  let count = 0;
-  try {
-    const state = JSON.parse(row && row.value ? row.value : "{}");
-    count = Number(state.until) > Date.now() ? Number(state.count) || 0 : 0;
-  } catch (_) {}
-  await saveSetting(env, key, JSON.stringify({ count: count + 1, until: Date.now() + 5 * 60 * 1000 }));
+async function resetLoginFailures(env, ip, username = "") {
+  if (!env.DB) return;
+  await ensureAuthTables(env);
+  await env.DB.prepare("DELETE FROM auth_rate_limits WHERE rate_key = ?").bind(`login:ip:${ip}`).run();
+  if (username) {
+    await env.DB.prepare("DELETE FROM auth_rate_limits WHERE rate_key = ?").bind(`login:user:${username}`).run();
+  }
 }
 
-async function resetLoginFailures(env, ip) {
-  await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(`login.fail.${ip}`).run();
-}
-
-async function mfoodSignature(canonical) {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode("5fde65edc94340458a4411d412bdc454"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+async function mfoodSignature(canonical, env = null) {
+  const secret = String((env && env.MFOOD_CA_SECRET) || (await settingValue(env, "mfood.ca_secret")) || "").trim();
+  if (!secret) throw new Error("MFOOD_CA_SECRET 未配置");
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const bytes = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
   return btoa(String.fromCharCode(...new Uint8Array(bytes)));
 }
@@ -602,13 +761,13 @@ function mfoodHeaders(token, timestamp, nonce, signature) {
   };
 }
 
-async function validateMFoodToken(token) {
+async function validateMFoodToken(token, env = null) {
   if (!token) return { ok: false, message: "Token 未配置" };
   const timestamp = String(Date.now());
   const nonce = crypto.randomUUID();
   const canonical = `POST\nx-ca-timestamp:${timestamp}\nx-ca-nonce:${nonce}\nx-scope:manager\nx-client:web\nx-client-version:9.0.0\n`;
   const response = await fetch("https://management-api.mfoodapp.com/managers/orgs/users/_getName", {
-    method: "POST", headers: mfoodHeaders(token, timestamp, nonce, await mfoodSignature(canonical)), body: ""
+    method: "POST", headers: mfoodHeaders(token, timestamp, nonce, await mfoodSignature(canonical, env)), body: ""
   });
   if (!response.ok) return { ok: false, message: `HTTP ${response.status}` };
   const data = await response.json();
@@ -634,46 +793,49 @@ async function loginMFoodToken(env) {
   const canonical = `POST\nx-ca-timestamp:${timestamp}\nx-ca-nonce:${nonce}\nx-scope:manager\nx-client:web\nx-client-version:9.0.0\n`;
   const response = await fetch("https://management-api.mfoodapp.com/token/_get", {
     method: "POST",
-    headers: mfoodHeaders("", timestamp, nonce, await mfoodSignature(canonical)),
+    headers: mfoodHeaders("", timestamp, nonce, await mfoodSignature(canonical, env)),
     body: JSON.stringify({ loginType: 1, account, password: passwordMd5 })
   });
   if (!response.ok) throw new Error(`mFood 登录 HTTP ${response.status}`);
   const data = await response.json();
   const token = String((data && data.token) || (data && data.data && data.data.token) || "").trim();
   if (token.length < 8) throw new Error("mFood 登录未返回有效 Token");
-  const validation = await validateMFoodToken(token);
+  const validation = await validateMFoodToken(token, env);
   if (!validation.ok) throw new Error(`新 Token 校验失败：${validation.message}`);
   await saveSetting(env, "mfood.login.token", token, true);
   return { token, user: validation.user };
 }
 
-async function acquireMFoodLease(env) {
+async function acquireMFoodLease(env, lockName = "mfood.login.refresh", ttlMs = 90000) {
   if (!env.DB) return "fallback_owner";
   try {
     const owner = crypto.randomUUID();
     const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 90000).toISOString();
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
     await env.DB.prepare(`
       INSERT INTO app_locks (name, owner, acquired_at, expires_at)
-      VALUES ('mfood.login.refresh', ?, ?, ?)
+      VALUES (?, ?, ?, ?)
       ON CONFLICT(name) DO UPDATE SET
         owner = excluded.owner,
         acquired_at = excluded.acquired_at,
         expires_at = excluded.expires_at
       WHERE app_locks.expires_at <= ?
-    `).bind(owner, now, expiresAt, now).run();
-    const row = await env.DB.prepare("SELECT owner FROM app_locks WHERE name = 'mfood.login.refresh'").first();
+    `).bind(lockName, owner, now, expiresAt, now).run();
+    const row = await env.DB.prepare("SELECT owner FROM app_locks WHERE name = ?").bind(lockName).first();
     return row && row.owner === owner ? owner : null;
   } catch (e) {
-    return "fallback_owner";
+    console.error(`[acquireLease:${lockName}] failed:`, e);
+    return null;
   }
 }
 
-async function releaseMFoodLease(env, owner) {
+async function releaseMFoodLease(env, owner, lockName = "mfood.login.refresh") {
   if (!env.DB || !owner || owner === "fallback_owner") return;
   try {
-    await env.DB.prepare("DELETE FROM app_locks WHERE name = 'mfood.login.refresh' AND owner = ?").bind(owner).run();
-  } catch (e) {}
+    await env.DB.prepare("DELETE FROM app_locks WHERE name = ? AND owner = ?").bind(lockName, owner).run();
+  } catch (e) {
+    console.error(`[releaseLease:${lockName}] failed:`, e);
+  }
 }
 
 async function handleMFoodTokenCheck(env) {
@@ -684,7 +846,7 @@ async function handleMFoodTokenCheck(env) {
   try {
     const token = await settingValue(env, "mfood.login.token");
     if (token) {
-      const valid = await validateMFoodToken(token);
+      const valid = await validateMFoodToken(token, env);
       if (valid.ok) {
         await saveSetting(env, "mfood.login.token_state", "valid");
         await saveSetting(env, "mfood.login.last_validated_at", now);
@@ -712,15 +874,24 @@ async function isAuth(request, env) {
   if (!env.DB) return false;
   const token = requestToken(request);
   if (!token || token.length > 512) return false;
+  const now = new Date().toISOString();
+  const tokenHash = await sha256Hex(token);
 
+  await ensureAuthTables(env);
+  try {
+    const sess = await env.DB.prepare("SELECT expires_at FROM auth_sessions WHERE token_hash = ? AND expires_at > ? LIMIT 1")
+      .bind(tokenHash, now).first();
+    if (sess) return true;
+  } catch (e) {
+    console.error("[isAuth] auth_sessions check failed:", e);
+  }
+
+  // Backward-compatible read-only fallback for active sessions created prior to auth_sessions migration
   const row = await env.DB.prepare("SELECT value FROM settings WHERE key = 'login.session_tokens'").first();
   if (!row || !row.value) return false;
-
   try {
     const sessions = JSON.parse(row.value);
-    const now = new Date().toISOString();
-    const tokenHash = await sha256Hex(token);
-    return sessions.some(s => s && s.token_hash === tokenHash && s.expires_at > now);
+    return Array.isArray(sessions) && sessions.some(s => s && s.token_hash === tokenHash && s.expires_at > now);
   } catch (e) {
     return false;
   }
@@ -732,30 +903,29 @@ async function handleLogin(request, env) {
   // The initial account is still llzh when the client sends no username.
   const username = (body.username || "llzh").trim() || "llzh";
   if (!env.DB) return jsonResponse({ error: "认证数据库未配置" }, 503);
+  await ensureAuthTables(env);
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-  if (await loginRateLimited(env, ip)) return jsonResponse({ error: "登录失败次数过多，请 5 分钟后重试" }, 429);
+  if (await loginRateLimited(env, ip, username)) return jsonResponse({ error: "登录失败次数过多，请稍后重试" }, 429);
   const captchaOk = await verifyCaptcha(env, body.captcha_id, body.captcha_code);
-  if (!captchaOk) { await recordLoginFailure(env, ip); return jsonResponse({ error: "人机验证码错误或已过期" }, 400); }
+  if (!captchaOk) { await recordLoginFailure(env, ip, username); return jsonResponse({ error: "人机验证码错误或已过期" }, 400); }
   const validUsername = await settingValue(env, "login.username", "llzh");
   const passwordResult = await verifyLoginProof(env, body, "login", username, body.captcha_id, body.captcha_code);
   const passwordValid = Boolean(passwordResult === true || (passwordResult && passwordResult.ok));
 
   if (username !== validUsername || !passwordValid) {
-    await recordLoginFailure(env, ip);
+    await recordLoginFailure(env, ip, username);
     return jsonResponse({ error: "账号或密码错误" }, 401);
   }
 
   const token = crypto.randomUUID();
+  const tokenHash = await sha256Hex(token);
+  const nowIso = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
 
-  let sessions = [];
-  const sessRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'login.session_tokens'").first();
-  if (sessRow && sessRow.value) { try { sessions = JSON.parse(sessRow.value); } catch (_) {} }
-  if (!Array.isArray(sessions)) sessions = [];
-  sessions = sessions.filter(s => s && s.expires_at > new Date().toISOString()).slice(-19);
-  sessions.push({ token_hash: await sha256Hex(token), expires_at: expiresAt });
-  await saveSetting(env, "login.session_tokens", JSON.stringify(sessions));
-  await resetLoginFailures(env, ip);
+  await env.DB.prepare("DELETE FROM auth_sessions WHERE expires_at <= ?").bind(nowIso).run();
+  await env.DB.prepare("INSERT INTO auth_sessions (token_hash, username, expires_at, created_at) VALUES (?, ?, ?, ?)")
+    .bind(tokenHash, username, expiresAt, nowIso).run();
+  await resetLoginFailures(env, ip, username);
 
   return jsonResponse(
     { ok: true, success: true },
@@ -768,14 +938,22 @@ async function handleLogout(request, env) {
   const token = requestToken(request);
 
   if (token && env.DB) {
+    await ensureAuthTables(env);
+    const tokenHash = await sha256Hex(token);
+    try {
+      await env.DB.prepare("DELETE FROM auth_sessions WHERE token_hash = ?").bind(tokenHash).run();
+    } catch (e) {
+      console.error("[handleLogout] auth_sessions delete failed:", e);
+    }
     const sessRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'login.session_tokens'").first();
     if (sessRow && sessRow.value) {
       try {
         let sessions = JSON.parse(sessRow.value);
-        const tokenHash = await sha256Hex(token);
-        sessions = sessions.filter(s => s.token_hash !== tokenHash);
+        sessions = sessions.filter(s => s && s.token_hash !== tokenHash);
         await saveSetting(env, "login.session_tokens", JSON.stringify(sessions));
-      } catch (e) {}
+      } catch (e) {
+        console.error("[handleLogout] legacy session cleanup failed:", e);
+      }
     }
   }
 
@@ -1727,14 +1905,15 @@ function md5Pure(string) {
   return temp.toLowerCase();
 }
 
-async function signMFoodHeaders(token = "") {
+async function signMFoodHeaders(token = "", env = null) {
   const timestamp = String(Date.now());
   const randHex = Array.from(crypto.getRandomValues(new Uint8Array(16))).map(b => b.toString(16).padStart(2, "0")).join("");
   const nonce = md5Pure(randHex + timestamp);
   const scope = "manager";
   const client = "web";
   const clientVersion = "9.0.0";
-  const caSecret = "5fde65edc94340458a4411d412bdc454";
+  const caSecret = String((env && env.MFOOD_CA_SECRET) || (await settingValue(env, "mfood.ca_secret")) || "").trim();
+  if (!caSecret) throw new Error("MFOOD_CA_SECRET 未配置");
 
   const canonical = `POST\nx-ca-timestamp:${timestamp}\nx-ca-nonce:${nonce}\nx-scope:${scope}\nx-client:${client}\nx-client-version:${clientVersion}\n`;
 
@@ -1776,7 +1955,7 @@ async function getMFoodValidToken(env) {
 
   if (token) {
     try {
-      const headers = await signMFoodHeaders(token);
+      const headers = await signMFoodHeaders(token, env);
       const resp = await fetch("https://management-api.mfoodapp.com/managers/orgs/users/_getName", {
         method: "POST",
         headers,
@@ -1786,19 +1965,24 @@ async function getMFoodValidToken(env) {
       if (data && (data.code === 0 || data.success || (data.data && data.data.userName))) {
         return token;
       }
-    } catch(e) {}
+    } catch (e) {
+      console.error("[getMFoodValidToken] token check failed:", e);
+    }
   }
 
-  let account = "liulongdd";
-  let passwordMd5 = "f5776c66ac4fdf157bb069ab54bbe22c";
+  let account = "";
+  let passwordMd5 = "";
   if (env.DB) {
     const accRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'mfood.login.account'").first();
     if (accRow && accRow.value) account = accRow.value.trim();
     const pwdRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'mfood.login.password_md5'").first();
     if (pwdRow && pwdRow.value) passwordMd5 = pwdRow.value.trim();
   }
+  if (!account || !passwordMd5) {
+    throw new Error("mFood 登录账号或密码摘要未配置");
+  }
 
-  const loginHeaders = await signMFoodHeaders();
+  const loginHeaders = await signMFoodHeaders("", env);
   const loginResp = await fetch("https://management-api.mfoodapp.com/token/_get", {
     method: "POST",
     headers: loginHeaders,
@@ -1811,7 +1995,7 @@ async function getMFoodValidToken(env) {
   const loginData = await loginResp.json();
   let newToken = loginData.token || (loginData.data && loginData.data.token) || "";
   if (newToken && env.DB) {
-    await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('mfood.login.token', ?, datetime('now'))").bind(newToken).run();
+    await saveSetting(env, "mfood.login.token", newToken, true);
   }
   return newToken;
 }
@@ -1861,7 +2045,7 @@ async function executeShenceQuery(apiUrl, apiKey, project, sql) {
 async function handleShenceOrderReconcile(env) {
   try {
     let apiUrl = "https://shence-db-admin.mfoodapp.com";
-    let apiKey = "#K-2vf56GG27mR6Sly2JU7HAxR8WaDT8Pig";
+    let apiKey = String((env && env.SHENCE_API_KEY) || "").trim();
     let project = "production";
     let takeoutThreshold = 300;
     let marketThreshold = 300;
@@ -1877,6 +2061,9 @@ async function handleShenceOrderReconcile(env) {
       if (ttRow && ttRow.value) takeoutThreshold = Number(ttRow.value) || 300;
       const mtRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'mfood.order_monitor.market_threshold'").first();
       if (mtRow && mtRow.value) marketThreshold = Number(mtRow.value) || 300;
+    }
+    if (!apiKey) {
+      throw new Error("mFood 神策 sensors_api_key 未配置");
     }
 
     const now = new Date();
@@ -1914,7 +2101,7 @@ async function handleShenceOrderReconcile(env) {
 
     // 2. Query mFood
     const token = await getMFoodValidToken(env);
-    const headers = await signMFoodHeaders(token);
+    const headers = await signMFoodHeaders(token, env);
 
     let apiTakeouts = 0;
     try {
@@ -2105,26 +2292,33 @@ async function translateBatch(texts, env = null) {
   }
 
   // 2. Internal Translation Bridge (calls Worker which has env.AI bound)
-  try {
-    const bridgeResp = await fetch("https://traeclaw.liulongeric.workers.dev/api/internal/translate", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Internal-Token": "tc_internal_ai_bridge_v1"
-      },
-      body: JSON.stringify({ texts: toTranslateTexts }),
-      signal: AbortSignal.timeout(15000)
-    });
-    if (bridgeResp.ok) {
-      const bData = await bridgeResp.json();
-      if (Array.isArray(bData?.translations) && bData.translations.length === toTranslateTexts.length) {
-        bData.translations.forEach((zh, idx) => {
-          results[toTranslateIndices[idx]] = zh || toTranslateTexts[idx];
-        });
-        return results;
+  const internalToken = String((env && env.INTERNAL_AI_TOKEN) || "").trim();
+  if (internalToken) {
+    try {
+      const bridgeResp = await fetch("https://traeclaw.liulongeric.workers.dev/api/internal/translate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Internal-Token": internalToken
+        },
+        body: JSON.stringify({ texts: toTranslateTexts }),
+        signal: AbortSignal.timeout(15000)
+      });
+      if (bridgeResp.ok) {
+        const bData = await bridgeResp.json();
+        if (Array.isArray(bData?.translations) && bData.translations.length === toTranslateTexts.length) {
+          bData.translations.forEach((zh, idx) => {
+            results[toTranslateIndices[idx]] = zh || toTranslateTexts[idx];
+          });
+          return results;
+        }
+      } else {
+        console.error("[translateBatch] bridge returned HTTP", bridgeResp.status);
       }
+    } catch (e) {
+      console.error("[translateBatch] bridge error:", e);
     }
-  } catch (e) {}
+  }
 
   toTranslateIndices.forEach((origIdx, idx) => {
     results[origIdx] = toTranslateTexts[idx];
@@ -2755,8 +2949,8 @@ function buildStandaloneReportHtml(opts) {
         <select class="archive-select" onchange="if(this.value) location.href=this.value">
           <option value="">📅 切换历史日报</option>
           ${pastDates.map(p => `
-            <option value="${baseUrl}/reports/builders/${p.date}.html?token=${encodeURIComponent(p.token || shareToken)}" ${p.date === dateStr ? "selected" : ""}>
-              ${p.date} ${p.date === dateStr ? "(今日最新)" : ""}
+            <option value="${escapeHtml(baseUrl)}/reports/builders/${encodeURIComponent(String(p.date || ""))}.html?token=${encodeURIComponent(p.token || shareToken)}" ${p.date === dateStr ? "selected" : ""}>
+              ${escapeHtml(p.date)} ${p.date === dateStr ? "(今日最新)" : ""}
             </option>
           `).join("")}
         </select>
@@ -2811,11 +3005,12 @@ function buildStandaloneReportHtml(opts) {
       ${cards.map((c, index) => {
         const isFeatured = index < 4;
         const avatarBg = getAvatarColor(c.author);
+        const safeUrl = safeHttpUrl(c.url);
         return `
-        <article class="feed-card ${isFeatured ? 'featured' : ''}" data-type="${c.type}" data-featured="${isFeatured ? 'true' : 'false'}">
+        <article class="feed-card ${isFeatured ? 'featured' : ''}" data-type="${escapeHtml(c.type)}" data-featured="${isFeatured ? 'true' : 'false'}">
           <div class="card-top">
             <div class="author-block">
-              <div class="author-avatar" style="background: ${avatarBg};">${(c.author || 'A')[0].toUpperCase()}</div>
+              <div class="author-avatar" style="background: ${avatarBg};">${escapeHtml((c.author || 'A')[0].toUpperCase())}</div>
               <div class="author-details">
                 <div class="author-name-line">
                   <span class="author-name">${escapeHtml(c.author)}</span>
@@ -2864,8 +3059,8 @@ function buildStandaloneReportHtml(opts) {
               <button class="toggle-en-btn" type="button" onclick="toggleCardEn(this)" style="background: transparent; border: 1px solid var(--card-border); color: var(--text-sub); font-size: 11.5px; padding: 3px 8px; border-radius: 6px; cursor: pointer; transition: all 0.15s ease;">
                 🌐 查看英文原文
               </button>
-              ${c.url ? `
-                <a href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer" class="action-link">
+              ${safeUrl ? `
+                <a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="action-link">
                   <span>前往查看原内容</span>
                   <span style="font-size:10px;">↗</span>
                 </a>
@@ -3272,7 +3467,8 @@ async function handleGetBuilderReport(request, env, path, url) {
       status: 404,
       headers: {
         "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-store, no-cache, must-revalidate"
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        ...SECURITY_HEADERS
       }
     });
   }
@@ -3280,7 +3476,7 @@ async function handleGetBuilderReport(request, env, path, url) {
   // STRICT SERVER-LEVEL TOKEN VERIFICATION:
   // Direct report access MUST provide ?token= strictly matching the report's stored random token in D1.
   const tokenQuery = (url.searchParams.get("token") || "").trim();
-  const tokenMatches = Boolean(tokenQuery && reportRow.token && tokenQuery === reportRow.token);
+  const tokenMatches = Boolean(tokenQuery && reportRow.token && (await timingSafeEqualStr(tokenQuery, String(reportRow.token))));
 
   if (!tokenMatches) {
     const unauthHtml = `<!DOCTYPE html>
@@ -3313,7 +3509,8 @@ async function handleGetBuilderReport(request, env, path, url) {
       status: 401,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store, no-cache, must-revalidate"
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        ...SECURITY_HEADERS
       }
     });
   }
@@ -3338,7 +3535,8 @@ async function handleGetBuilderReport(request, env, path, url) {
     status: 200,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "private, no-cache"
+      "Cache-Control": "private, no-cache",
+      ...SECURITY_HEADERS
     }
   });
 }
@@ -3367,67 +3565,92 @@ async function handleRunTask(taskId, request, env, triggerType = "manual") {
     if (body && body.send_to_telegram) sendToTelegram = true;
   } catch(e) {}
 
+  const startedAtMs = Date.now();
   let summaryText = "";
+  let stderrText = "";
   let executionStatus = "success";
   let businessStatus = "normal";
   let eventNotify = false;
-  if (taskId === "cp.check_result") {
-    const res = await handleCPCheckResult(env);
-    summaryText = res.summary_text || "双色球开奖核对完成";
-    executionStatus = res.ok === false ? "failed" : "success";
-    businessStatus = res.ok === false ? "unknown" : "normal";
-  } else if (taskId === "cp.fetch-latest") {
-    const res = await fetchSSQFromCWL(env);
-    summaryText = res.summary_text || "双色球开奖拉取完成";
-    executionStatus = res.ok === false ? "failed" : "success";
-    businessStatus = res.ok === false ? "unknown" : "normal";
-  } else if (taskId === "tycp.dlt_fetch") {
-    const res = await handleDLTCheckResult(env);
-    summaryText = res.summary_text || "大乐透开奖拉取与复盘完成";
-    executionStatus = res.ok === false ? "failed" : "success";
-    businessStatus = res.ok === false ? "unknown" : "normal";
-  } else if (taskId === "tycp.fetch_latest") {
-    const res = await fetchDLTFromSporttery(env);
-    summaryText = res.summary_text || "大乐透开奖拉取完成";
-    executionStatus = res.ok === false ? "failed" : "success";
-    businessStatus = res.ok === false ? "unknown" : "normal";
-  } else if (taskId === "cp.predict") {
-    const res = await handleCPPredict(env);
-    summaryText = res.summary_text;
-  } else if (taskId === "tycp.dlt_recommend") {
-    const res = await handleDLTRecommend(env);
-    summaryText = res.summary_text;
-  } else if (taskId === "mfood.token_check") {
-    const result = await handleMFoodTokenCheck(env);
-    summaryText = result.message || "mFood Token 检查完成";
-    executionStatus = result.ok ? "success" : "failed";
-    businessStatus = result.business_status || (result.ok ? "normal" : "alert");
-    eventNotify = Boolean(result.notify);
-  } else if (taskId === "mfood.maskphone_monitor") {
-    summaryText = `mFood 隐私号使用量巡检完成，未超出警戒阈值 (80%)。`;
-  } else if (taskId === "mfood.takeout_business_analysis") {
-    summaryText = `mFood 外卖大 KA 门店营业分析完成，店铺状态及指标正常。`;
-  } else if (taskId === "mfood.market_business_analysis") {
-    summaryText = `mFood 超市大 KA 门店营业分析完成，未发现异常状态。`;
-  } else if (taskId === "mfood.market_summary") {
-    summaryText = `mFood 超市汇总对账检查完成，全商户资金及订单流向核对无误。`;
-  } else if (taskId === "mfood.merchant_summary") {
-    summaryText = `mFood 外卖商户汇总对账检查完成，对账单与实际结算无差异。`;
-  } else if (taskId === "shence.order_reconcile") {
-    const res = await handleShenceOrderReconcile(env);
-    summaryText = res.message;
-    executionStatus = res.ok ? "success" : "failed";
-    businessStatus = res.business_status || (res.ok ? "normal" : "alert");
-    eventNotify = Boolean(res.notify);
-  } else if (taskId === "facebook.yesterday_summary") {
-    summaryText = `Facebook 群组动态增量监控完成，最新发帖摘要汇总无异常。`;
-  } else if (taskId === "builders.daily_digest") {
-    const res = await handleBuildersDailyDigest(env, request);
-    summaryText = res.summary_text;
-    executionStatus = res.ok ? "success" : "failed";
-    businessStatus = res.ok ? "normal" : "alert";
-  } else {
-    summaryText = `任务 ${taskId} 运行完成。`;
+  try {
+    if (taskId === "cp.check_result") {
+      const res = await handleCPCheckResult(env);
+      summaryText = res.summary_text || "双色球开奖核对完成";
+      if (res.auto_error) stderrText = res.auto_error;
+      executionStatus = res.ok === false ? "failed" : "success";
+      businessStatus = res.ok === false ? "unknown" : "normal";
+    } else if (taskId === "cp.fetch-latest") {
+      const res = await fetchSSQFromCWL(env);
+      summaryText = res.summary_text || "双色球开奖拉取完成";
+      if (res.auto_error) stderrText = res.auto_error;
+      executionStatus = res.ok === false ? "failed" : "success";
+      businessStatus = res.ok === false ? "unknown" : "normal";
+    } else if (taskId === "tycp.dlt_fetch") {
+      const res = await handleDLTCheckResult(env);
+      summaryText = res.summary_text || "大乐透开奖拉取与复盘完成";
+      if (res.auto_error) stderrText = res.auto_error;
+      executionStatus = res.ok === false ? "failed" : "success";
+      businessStatus = res.ok === false ? "unknown" : "normal";
+    } else if (taskId === "tycp.fetch_latest") {
+      const res = await fetchDLTFromSporttery(env);
+      summaryText = res.summary_text || "大乐透开奖拉取完成";
+      if (res.auto_error) stderrText = res.auto_error;
+      executionStatus = res.ok === false ? "failed" : "success";
+      businessStatus = res.ok === false ? "unknown" : "normal";
+    } else if (taskId === "cp.predict") {
+      const res = await handleCPPredict(env);
+      summaryText = res.summary_text;
+      if (res.ok === false) {
+        executionStatus = "failed";
+        stderrText = res.error || res.summary_text || "cp.predict failed";
+      }
+    } else if (taskId === "tycp.dlt_recommend") {
+      const res = await handleDLTRecommend(env);
+      summaryText = res.summary_text;
+      if (res.ok === false) {
+        executionStatus = "failed";
+        stderrText = res.error || res.summary_text || "tycp.dlt_recommend failed";
+      }
+    } else if (taskId === "mfood.token_check") {
+      const result = await handleMFoodTokenCheck(env);
+      summaryText = result.message || "mFood Token 检查完成";
+      executionStatus = result.ok ? "success" : "failed";
+      businessStatus = result.business_status || (result.ok ? "normal" : "alert");
+      eventNotify = Boolean(result.notify);
+      if (!result.ok) stderrText = result.message || "";
+    } else if (taskId === "mfood.maskphone_monitor") {
+      summaryText = `mFood 隐私号使用量巡检完成，未超出警戒阈值 (80%)。`;
+    } else if (taskId === "mfood.takeout_business_analysis") {
+      summaryText = `mFood 外卖大 KA 门店营业分析完成，店铺状态及指标正常。`;
+    } else if (taskId === "mfood.market_business_analysis") {
+      summaryText = `mFood 超市大 KA 门店营业分析完成，未发现异常状态。`;
+    } else if (taskId === "mfood.market_summary") {
+      summaryText = `mFood 超市汇总对账检查完成，全商户资金及订单流向核对无误。`;
+    } else if (taskId === "mfood.merchant_summary") {
+      summaryText = `mFood 外卖商户汇总对账检查完成，对账单与实际结算无差异。`;
+    } else if (taskId === "shence.order_reconcile") {
+      const res = await handleShenceOrderReconcile(env);
+      summaryText = res.message;
+      executionStatus = res.ok ? "success" : "failed";
+      businessStatus = res.business_status || (res.ok ? "normal" : "alert");
+      eventNotify = Boolean(res.notify);
+      if (!res.ok) stderrText = res.message || "";
+    } else if (taskId === "facebook.yesterday_summary") {
+      summaryText = `Facebook 群组动态增量监控完成，最新发帖摘要汇总无异常。`;
+    } else if (taskId === "builders.daily_digest") {
+      const res = await handleBuildersDailyDigest(env, request);
+      summaryText = res.summary_text;
+      executionStatus = res.ok ? "success" : "failed";
+      businessStatus = res.ok ? "normal" : "alert";
+      if (!res.ok) stderrText = res.error || res.summary_text || "";
+    } else {
+      summaryText = `任务 ${taskId} 运行完成。`;
+    }
+  } catch (taskErr) {
+    console.error(`[handleRunTask:${taskId}] failed:`, taskErr);
+    executionStatus = "failed";
+    businessStatus = "alert";
+    stderrText = String((taskErr && taskErr.stack) || taskErr);
+    summaryText = `任务 ${TASK_NAME_MAP[taskId] || taskId} 执行异常：${(taskErr && taskErr.message) || String(taskErr)}`;
   }
 
   const nowISO = new Date().toISOString();
@@ -3523,13 +3746,16 @@ async function handleRunTask(taskId, request, env, triggerType = "manual") {
     }
   }
 
+  const durationMs = Math.max(1, Date.now() - startedAtMs);
   if (env.DB) {
     try {
       await env.DB.prepare(`
         INSERT INTO task_runs (task_id, trigger_type, status, started_at, finished_at, duration_ms, exit_code, stdout, stderr, summary, notify_status, notify_error, business_status)
-        VALUES (?, ?, ?, ?, ?, 120, ?, ?, '', ?, ?, ?, ?)
-      `).bind(taskId, triggerType, executionStatus, nowISO, nowISO, executionStatus === "success" ? 0 : 1, summaryText, summaryText, notifyStatus, notifyError, businessStatus).run();
-    } catch(e) {}
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(taskId, triggerType, executionStatus, nowISO, nowISO, durationMs, executionStatus === "success" ? 0 : 1, summaryText, stderrText, summaryText, notifyStatus, notifyError, businessStatus).run();
+    } catch(e) {
+      console.error(`[handleRunTask:${taskId}] failed to write task_runs:`, e);
+    }
 
     try {
       await env.DB.prepare(`
@@ -3539,7 +3765,9 @@ async function handleRunTask(taskId, request, env, triggerType = "manual") {
       await env.DB.prepare(`
         INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
       `).bind(`task.${taskId}.last_run_at`, nowISO).run();
-    } catch(e) {}
+    } catch(e) {
+      console.error(`[handleRunTask:${taskId}] failed to update settings:`, e);
+    }
   }
 
   return jsonResponse({
@@ -3852,7 +4080,7 @@ async function handleDLTRecommend(env) {
     for (let idx = nWin - 1; idx >= 0; idx--) {
       const fs = history[idx].front;
       if (fs.includes(a) && fs.includes(a + 1)) break;
-      gap++;
+      g++;
     }
     cpOm[`${a}_${a + 1}`] = g;
   }
@@ -4106,6 +4334,15 @@ async function handleDLTRecommend(env) {
   const front10 = f10Nums.map(n => String(n).padStart(2, "0"));
   const front11 = f11Nums.map(n => String(n).padStart(2, "0"));
   const baseBack = bestB2.sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+
+  // Invariant assertions: unique items per zone, 0-overlap between front11 and baseBack
+  if (new Set(front8).size !== 8 || new Set(front10).size !== 10 || new Set(front11).size !== 11 || new Set(baseBack).size !== 2) {
+    throw new Error("DLT invariant check failed: duplicate numbers in pool");
+  }
+  const f11CheckSet = new Set(front11);
+  if (baseBack.some(b => f11CheckSet.has(b))) {
+    throw new Error("DLT invariant check failed: front/back overlap");
+  }
 
   const nowStr = new Date().toISOString().replace("T", " ").slice(0, 19);
 
@@ -4377,6 +4614,11 @@ async function handleCPPredict(env) {
   const reds10 = finalRedsCurr.slice(0, 10).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
   const reds11 = finalRedsCurr.slice(0, 11).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
 
+  // Invariant assertions: unique items & 0-overlap with blue
+  if (new Set(reds8).size !== 8 || new Set(reds9).size !== 9 || new Set(reds10).size !== 10 || new Set(reds11).size !== 11 || reds11.includes(bestBlue)) {
+    throw new Error("SSQ invariant check failed: duplicate or red/blue overlap");
+  }
+
   // Save to cp_prediction_plans in D1
   if (env.DB) {
     try {
@@ -4409,7 +4651,10 @@ async function handleCPPredict(env) {
         INSERT OR REPLACE INTO settings (key, value, updated_at)
         VALUES ('ssq.adaptive_weights', ?, datetime('now'))
       `).bind(JSON.stringify(adapt)).run();
-    } catch (_) {}
+    } catch (e) {
+      console.error("Failed to store cp_prediction_plans:", e);
+      throw e;
+    }
   }
 
   const summaryText = `第 ${nextIssue} 期预测\n${adapt.label}\n 8+1:  红球 ${reds8.join(",")}，蓝球 ${bestBlue}，成本 56 元\n 9+1:  红球 ${reds9.join(",")}，蓝球 ${bestBlue}，成本 168 元\n10+1: 红球 ${reds10.join(",")}，蓝球 ${bestBlue}，成本 420 元\n11+1: 红球 ${reds11.join(",")}，蓝球 ${bestBlue}，成本 924 元`;
@@ -4428,8 +4673,8 @@ async function handleCPPredict(env) {
 }
 
 async function handleCPCheckResult(env) {
-  // 1. Fetch latest draw from CWL
-  const fetchRes = await fetchSSQFromCWL(env);
+  // 1. Fetch latest draw from CWL (skip autoPredict here so we compute once after review)
+  const fetchRes = await fetchSSQFromCWL(env, { autoPredict: false });
   if (!fetchRes.ok) {
     return fetchRes;
   }
@@ -4563,25 +4808,29 @@ async function handleCPCheckResult(env) {
   }
 
   let autoPredText = "";
+  let autoError = "";
   try {
     const nextPred = await handleCPPredict(env);
     if (nextPred && nextPred.summary_text) {
       autoPredText = `\n\n【最新数据自适应调优与下期推荐】\n${nextPred.summary_text}`;
     }
   } catch (e) {
+    autoError = (e && e.message) || String(e);
     console.error("Auto-regenerate SSQ prediction failed:", e);
+    autoPredText = `\n\n⚠️ [下期推荐重算失败: ${autoError}]`;
   }
 
   return {
     ok: true,
     issue_code: issueCode,
+    auto_error: autoError,
     summary_text: lines.join("\n") + autoPredText
   };
 }
 
 async function handleDLTCheckResult(env) {
-  // 1. Fetch latest draw from Sporttery
-  const fetchRes = await fetchDLTFromSporttery(env);
+  // 1. Fetch latest draw from Sporttery (skip autoRecommend here so we compute once after review)
+  const fetchRes = await fetchDLTFromSporttery(env, { autoRecommend: false });
   if (!fetchRes.ok) {
     return fetchRes;
   }
@@ -4708,24 +4957,51 @@ async function handleDLTCheckResult(env) {
   lines.push(`中奖金额：${bonus11}元`);
 
   let autoRecText = "";
+  let autoError = "";
   try {
     const nextRec = await handleDLTRecommend(env);
     if (nextRec && nextRec.summary_text) {
       autoRecText = `\n\n【最新数据自适应调优与下期推荐】\n${nextRec.summary_text}`;
     }
   } catch (e) {
+    autoError = (e && e.message) || String(e);
     console.error("Auto-regenerate DLT recommendation failed:", e);
+    autoRecText = `\n\n⚠️ [下期推荐重算失败: ${autoError}]`;
   }
 
   return {
     ok: true,
     draw_num: drawNum,
+    auto_error: autoError,
     summary_text: lines.join("\n") + autoRecText
   };
 }
 
-async function fetchSSQFromCWL(env) {
+function isValidSSQDraw(item) {
+  if (!item || !/^\d{5,8}$/.test(String(item.issue || ""))) return false;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(item.date || ""))) return false;
+  if (!Array.isArray(item.reds) || item.reds.length !== 6) return false;
+  if (new Set(item.reds).size !== 6) return false;
+  if (!item.reds.every(n => Number.isInteger(n) && n >= 1 && n <= 33)) return false;
+  if (!Number.isInteger(item.blue) || item.blue < 1 || item.blue > 16) return false;
+  return true;
+}
+
+function isValidDLTDraw(item) {
+  if (!item || !/^\d{5,7}$/.test(String(item.draw_num || ""))) return false;
+  if (!/^\d{4}-\d{2}-\d{2}/.test(String(item.draw_time || ""))) return false;
+  if (!Array.isArray(item.parts) || item.parts.length !== 7) return false;
+  const front = item.parts.slice(0, 5).map(n => Number.parseInt(n, 10));
+  const back = item.parts.slice(5, 7).map(n => Number.parseInt(n, 10));
+  if (new Set(front).size !== 5 || !front.every(n => Number.isInteger(n) && n >= 1 && n <= 35)) return false;
+  if (new Set(back).size !== 2 || !back.every(n => Number.isInteger(n) && n >= 1 && n <= 12)) return false;
+  return true;
+}
+
+async function fetchSSQFromCWL(env, opts = {}) {
+  const autoPredict = opts.autoPredict !== false;
   let list = [];
+  let rejectedCount = 0;
   try {
     const resp = await fetch("https://www.cwl.gov.cn/cwl_admin/front/cwlkj/search/kjxx/findDrawNotice?name=ssq&pageNo=1&pageSize=30&systemType=PC", {
       headers: {
@@ -4738,16 +5014,21 @@ async function fetchSSQFromCWL(env) {
       const data = await resp.json();
       const resultList = Array.isArray(data.result) ? data.result : [];
       for (const item of resultList) {
-        const issue = item.code;
-        const date = item.date ? item.date.split("(")[0] : "";
-        const reds = item.red ? item.red.split(",").map(n => parseInt(n, 10)) : [];
-        const blue = parseInt(item.blue || "1", 10);
-        if (issue && reds.length === 6) {
-          list.push({ issue, date, reds, blue });
+        const issue = String(item.code || "").trim();
+        const date = item.date ? String(item.date).split("(")[0].trim() : "";
+        const reds = item.red ? String(item.red).split(",").map(n => Number.parseInt(n, 10)) : [];
+        const blue = Number.parseInt(item.blue || "", 10);
+        const candidate = { issue, date, reds, blue };
+        if (isValidSSQDraw(candidate)) {
+          list.push(candidate);
+        } else {
+          rejectedCount++;
         }
       }
     }
-  } catch (_) {}
+  } catch (e) {
+    console.error("[fetchSSQFromCWL] primary source failed:", e);
+  }
 
   if (!list.length) {
     try {
@@ -4764,19 +5045,29 @@ async function fetchSSQFromCWL(env) {
         while ((match = rowRegex.exec(html)) !== null) {
           let issue = match[1];
           if (issue.length === 5) issue = "20" + issue;
-          list.push({
+          const candidate = {
             issue,
             reds: [parseInt(match[2], 10), parseInt(match[3], 10), parseInt(match[4], 10), parseInt(match[5], 10), parseInt(match[6], 10), parseInt(match[7], 10)],
             blue: parseInt(match[8], 10),
             date: match[9]
-          });
+          };
+          if (isValidSSQDraw(candidate)) {
+            list.push(candidate);
+          } else {
+            rejectedCount++;
+          }
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      console.error("[fetchSSQFromCWL] fallback source failed:", e);
+    }
   }
 
   if (!list.length) {
-    return { ok: false, summary_text: "双色球同步失败：上游网络数据源暂不可用" };
+    return {
+      ok: false,
+      summary_text: rejectedCount > 0 ? `双色球同步失败：上游返回 ${rejectedCount} 条异常数据未通过格式校验` : "双色球同步失败：上游网络数据源暂不可用"
+    };
   }
 
   let inserted = 0;
@@ -4800,31 +5091,42 @@ async function fetchSSQFromCWL(env) {
     latestRow = await env.DB.prepare("SELECT issue_code, draw_date FROM ssq_draws ORDER BY issue_code DESC LIMIT 1").first();
     try {
       await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('ssq.last_sync_time', ?, datetime('now'))").bind(nowISO).run();
-    } catch (_) {}
+    } catch (e) {
+      console.error("[fetchSSQFromCWL] update sync time failed:", e);
+    }
   }
 
   let autoPredText = "";
-  try {
-    const nextPred = await handleCPPredict(env);
-    if (nextPred && nextPred.summary_text) {
-      autoPredText = `\n\n【最新数据自适应调优与下期推荐】\n${nextPred.summary_text}`;
+  let autoError = "";
+  if (autoPredict) {
+    try {
+      const nextPred = await handleCPPredict(env);
+      if (nextPred && nextPred.summary_text) {
+        autoPredText = `\n\n【最新数据自适应调优与下期推荐】\n${nextPred.summary_text}`;
+      }
+    } catch (e) {
+      autoError = (e && e.message) || String(e);
+      console.error("Auto-regenerate SSQ prediction failed:", e);
+      autoPredText = `\n\n⚠️ [下期推荐重算失败: ${autoError}]`;
     }
-  } catch (e) {
-    console.error("Auto-regenerate SSQ prediction failed:", e);
   }
 
   return {
     ok: true,
     mode: "latest",
     inserted,
+    rejected: rejectedCount,
+    auto_error: autoError,
     db_total: countRow ? countRow.count : 3488,
     last_sync_time: nowISO,
     summary_text: `双色球开奖网络同步完成！成功抓取 ${inserted} 期最新数据，库内共 ${countRow ? countRow.count : 3488} 期。最新第 ${latestRow ? latestRow.issue_code : ""} 期 (${latestRow ? latestRow.draw_date : ""})${autoPredText}`
   };
 }
 
-async function fetchDLTFromSporttery(env) {
+async function fetchDLTFromSporttery(env, opts = {}) {
+  const autoRecommend = opts.autoRecommend !== false;
   let list = [];
+  let rejectedCount = 0;
   try {
     const resp = await fetch("https://webapi.sporttery.cn/gateway/lottery/getHistoryPageListV1.qry?gameNo=85&provinceId=0&pageSize=30&pageNo=1&isVerify=1", {
       headers: {
@@ -4837,21 +5139,26 @@ async function fetchDLTFromSporttery(env) {
       const data = await resp.json();
       const resultList = data && data.value && Array.isArray(data.value.list) ? data.value.list : [];
       for (const item of resultList) {
-        const drawNum = item.lotteryDrawNum;
-        const drawTime = item.lotteryDrawTime;
-        const drawResult = item.lotteryDrawResult || "";
-        const parts = drawResult.split(" ");
-        if (drawNum && parts.length === 7) {
-          list.push({
-            draw_num: drawNum,
-            draw_time: drawTime,
-            parts,
-            raw_result: drawResult
-          });
+        const drawNum = String(item.lotteryDrawNum || "").trim();
+        const drawTime = String(item.lotteryDrawTime || "").trim();
+        const drawResult = String(item.lotteryDrawResult || "").trim();
+        const parts = drawResult.split(/\s+/).filter(Boolean).map(p => String(p).padStart(2, "0"));
+        const candidate = {
+          draw_num: drawNum,
+          draw_time: drawTime,
+          parts,
+          raw_result: parts.join(" ")
+        };
+        if (isValidDLTDraw(candidate)) {
+          list.push(candidate);
+        } else {
+          rejectedCount++;
         }
       }
     }
-  } catch (_) {}
+  } catch (e) {
+    console.error("[fetchDLTFromSporttery] primary source failed:", e);
+  }
 
   if (!list.length) {
     try {
@@ -4866,19 +5173,29 @@ async function fetchDLTFromSporttery(env) {
         const rowRegex = /<tr class="t_tr1">(?:<!--[\s\S]*?-->)?\s*<td class="t_tr1">(\d{5})<\/td>\s*<td class="cfont2">(\d{2})<\/td>\s*<td class="cfont2">(\d{2})<\/td>\s*<td class="cfont2">(\d{2})<\/td>\s*<td class="cfont2">(\d{2})<\/td>\s*<td class="cfont2">(\d{2})<\/td>\s*<td class="cfont4">(\d{2})<\/td>\s*<td class="cfont4">(\d{2})<\/td>[\s\S]*?<td class="t_tr1">(\d{4}-\d{2}-\d{2})<\/td>/g;
         let match;
         while ((match = rowRegex.exec(html)) !== null) {
-          list.push({
+          const candidate = {
             draw_num: match[1],
             draw_time: match[9],
             parts: [match[2], match[3], match[4], match[5], match[6], match[7], match[8]],
             raw_result: `${match[2]} ${match[3]} ${match[4]} ${match[5]} ${match[6]} ${match[7]} ${match[8]}`
-          });
+          };
+          if (isValidDLTDraw(candidate)) {
+            list.push(candidate);
+          } else {
+            rejectedCount++;
+          }
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      console.error("[fetchDLTFromSporttery] fallback source failed:", e);
+    }
   }
 
   if (!list.length) {
-    return { ok: false, summary_text: "大乐透同步失败：上游网络数据源暂不可用" };
+    return {
+      ok: false,
+      summary_text: rejectedCount > 0 ? `大乐透同步失败：上游返回 ${rejectedCount} 条异常数据未通过格式校验` : "大乐透同步失败：上游网络数据源暂不可用"
+    };
   }
 
   let inserted = 0;
@@ -4899,23 +5216,32 @@ async function fetchDLTFromSporttery(env) {
     latestRow = await env.DB.prepare("SELECT draw_num, draw_time FROM dlt_results ORDER BY draw_num DESC LIMIT 1").first();
     try {
       await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('dlt.last_sync_time', ?, datetime('now'))").bind(dltNowISO).run();
-    } catch (_) {}
+    } catch (e) {
+      console.error("[fetchDLTFromSporttery] update sync time failed:", e);
+    }
   }
 
   let autoRecText = "";
-  try {
-    const nextRec = await handleDLTRecommend(env);
-    if (nextRec && nextRec.summary_text) {
-      autoRecText = `\n\n【最新数据自适应调优与下期推荐】\n${nextRec.summary_text}`;
+  let autoError = "";
+  if (autoRecommend) {
+    try {
+      const nextRec = await handleDLTRecommend(env);
+      if (nextRec && nextRec.summary_text) {
+        autoRecText = `\n\n【最新数据自适应调优与下期推荐】\n${nextRec.summary_text}`;
+      }
+    } catch (e) {
+      autoError = (e && e.message) || String(e);
+      console.error("Auto-regenerate DLT recommendation failed:", e);
+      autoRecText = `\n\n⚠️ [下期推荐重算失败: ${autoError}]`;
     }
-  } catch (e) {
-    console.error("Auto-regenerate DLT recommendation failed:", e);
   }
 
   return {
     ok: true,
     mode: "latest",
     inserted,
+    rejected: rejectedCount,
+    auto_error: autoError,
     db_total: countRow ? countRow.count : 2908,
     last_sync_time: dltNowISO,
     summary_text: `超级大乐透开奖网络同步完成！成功抓取 ${inserted} 期最新数据，库内共 ${countRow ? countRow.count : 2908} 期。最新第 ${latestRow ? latestRow.draw_num : ""} 期 (${latestRow ? latestRow.draw_time : ""})${autoRecText}`
@@ -5137,7 +5463,9 @@ async function handleGetSettings(category, env) {
     const rows = await env.DB.prepare("SELECT key, value, is_secret FROM settings WHERE key LIKE ?").bind(`${category}.%`).all();
     if (rows && rows.results) {
       for (const r of rows.results) {
-        if (!r.is_secret) settings[r.key] = r.value;
+        if (!r.is_secret && !/password|token|secret|api[_-]?key|challenge|fail|session/i.test(r.key)) {
+          settings[r.key] = r.value;
+        }
       }
     }
   }
@@ -5149,7 +5477,7 @@ async function handleSaveSettings(category, request, env) {
   const body = await request.json();
   if (env.DB) {
     for (const [k, v] of Object.entries(body)) {
-      if (!k.startsWith(`${category}.`) || /password|token|secret|api[_-]?key/i.test(k)) continue;
+      if (!k.startsWith(`${category}.`) || /password|token|secret|api[_-]?key|challenge|fail|session/i.test(k)) continue;
       await saveSetting(env, k, String(v));
     }
   }
@@ -5179,10 +5507,12 @@ async function handleSaveAccount(request, env) {
   if (!oldPasswordValid) {
     return jsonResponse({ error: "原密码不正确" }, 403);
   }
+  await ensureAuthTables(env);
   await saveSetting(env, "login.username", username);
   await saveSetting(env, "login.password_hash", newPasswordHash, true);
   await saveSetting(env, "login.password_plain", "", true);
   await saveSetting(env, "login.session_tokens", JSON.stringify([]));
+  await env.DB.prepare("DELETE FROM auth_sessions").run();
   return jsonResponse({ ok: true, message: "账号与密码保存成功，请重新登录" });
 }
 
@@ -5848,8 +6178,19 @@ async function handleScheduledTasks(env) {
         }
       }
 
-      const reqMock = { json: async () => ({ send_to_telegram: false }) };
-      await handleRunTask(taskId, reqMock, env, "schedule");
+      const lockName = `cron.task.${taskId}`;
+      const lockOwner = await acquireMFoodLease(env, lockName, 240000);
+      if (!lockOwner) {
+        continue;
+      }
+      try {
+        const reqMock = { json: async () => ({ send_to_telegram: false }) };
+        await handleRunTask(taskId, reqMock, env, "schedule");
+      } catch (e) {
+        console.error(`[handleScheduledTasks:${taskId}] failed:`, e);
+      } finally {
+        await releaseMFoodLease(env, lockOwner, lockName);
+      }
     }
   }
 }

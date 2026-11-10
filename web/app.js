@@ -284,6 +284,17 @@ function formatSyncTime(val) {
   }).replace(/\//g, "-");
 }
 
+function safeHref(url) {
+  const s = String(url || "").trim();
+  if (!s) return "#";
+  if (s.startsWith("/") && !s.startsWith("//")) return s;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.toString();
+  } catch (_) {}
+  return "#";
+}
+
 function renderAgents() {
   const filtered = agents.filter((agent) => {
     if (!searchQuery) return true;
@@ -321,7 +332,7 @@ function renderAgents() {
     const wrap = document.createElement("div");
     wrap.className = "agent-item-wrap";
     wrap.innerHTML = `
-      <button class="agent-item${agent.id === selectedAgentId ? " active" : ""}" data-agent-id="${agent.id}">
+      <button class="agent-item${agent.id === selectedAgentId ? " active" : ""}" data-agent-id="${escapeHtml(agent.id)}">
         <div class="agent-main">
           <strong>${escapeHtml(agent.name)}</strong>
           <span>${escapeHtml(agent.alias ? `${agent.default_name} · ${agent.folder}` : agent.folder)}</span>
@@ -331,12 +342,12 @@ function renderAgents() {
         </div>
       </button>
       <div class="agent-sort-actions">
-        <button class="sort-btn up" data-action="move-up" data-agent-id="${agent.id}" title="上移"${isFirst ? " disabled" : ""}>
+        <button class="sort-btn up" data-action="move-up" data-agent-id="${escapeHtml(agent.id)}" title="上移"${isFirst ? " disabled" : ""}>
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="18 15 12 9 6 15"></polyline>
           </svg>
         </button>
-        <button class="sort-btn down" data-action="move-down" data-agent-id="${agent.id}" title="下移"${isLast ? " disabled" : ""}>
+        <button class="sort-btn down" data-action="move-down" data-agent-id="${escapeHtml(agent.id)}" title="下移"${isLast ? " disabled" : ""}>
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="6 9 12 15 18 9"></polyline>
           </svg>
@@ -553,7 +564,7 @@ function renderRunRow(run) {
           <div class="run-summary-text">${escapeHtml(summaryText)}</div>
           ${reportUrl ? `
             <div class="run-summary-more">
-              <a class="run-report-btn" href="${escapeHtml(reportUrl)}" target="_blank" title="查看完整諮詢報告">
+              <a class="run-report-btn" href="${escapeHtml(safeHref(reportUrl))}" target="_blank" rel="noopener noreferrer" title="查看完整諮詢報告">
                 <i class="ti ti-external-link"></i> 查看更多（完整內容）
               </a>
             </div>
@@ -2328,7 +2339,7 @@ function renderGlobalRunRow(run) {
           <div class="run-summary-text">${escapeHtml(summaryText)}</div>
           ${reportUrl ? `
             <div class="run-summary-more">
-              <a class="run-report-btn" href="${escapeHtml(reportUrl)}" target="_blank" title="查看完整資訊報告">
+              <a class="run-report-btn" href="${escapeHtml(safeHref(reportUrl))}" target="_blank" rel="noopener noreferrer" title="查看完整資訊報告">
                 <i class="ti ti-external-link"></i> 查看更多（完整內容）
               </a>
             </div>

@@ -324,7 +324,7 @@ def compute_dynamic_pools_v6(history):
     f8 = list(best_f8)
     n9 = rank_exp_f(f8, rem); f9 = sorted(f8 + [n9]); rem.remove(n9)
     n10 = rank_exp_f(f9, rem); f10 = sorted(f9 + [n10]); rem.remove(n10)
-    n11 = rank_exp_f(f10, rem); f11 = sorted(f10 + [n11])
+    n11 = rank_exp_f(f10, rem); f11 = sorted(f10 + [n11]); rem.remove(n11)
 
     om_b = {b: 0 for b in range(1, 13)}
     for b in range(1, 13):
@@ -386,6 +386,10 @@ def compute_dynamic_pools_v6(history):
     ranked_backs = sorted(allowed_back, key=lambda b: -back_scores[b])
     rem_b = [b for b in ranked_backs if b not in best_back_pair]
     back_pool_4 = best_back_pair + rem_b[:2]
+
+    assert len(set(f8)) == 8 and len(set(f10)) == 10 and len(set(f11)) == 11, "DLT front pools contain duplicates"
+    assert len(set(front_pool_15)) == 15, "DLT front_pool_15 contains duplicates"
+    assert set(f11).isdisjoint(set(best_back_pair)), "DLT front/back overlap detected"
 
     v6_bundles = {
         'base_front': fmt(best_5),
