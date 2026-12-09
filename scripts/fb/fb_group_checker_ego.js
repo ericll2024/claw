@@ -228,72 +228,62 @@ async function main() {
     }
 
     console.log(`\n[${i+1}/${groups.length}] Navigating via ${tool}: ${targetUrl}`);
-            const idMatch = url.match(/(?:posts|permalink)\\/(\\d+)/);
-            const id = idMatch?.[1] || url || fullText.substring(0, 50);
+    try {
+      runBrowserTool(tool, ['navigate', '--session', sessionId, '--tab-id', String(tabId), '--timeout', '90s', targetUrl]);
+      await sleep(6000);
+      const title = runBrowserTool(tool, ['evaluate', '--session', sessionId, '--tab-id', String(tabId), 'document.title']);
+      const groupName = title.replace(/\(\d+\+\)\s*/, '').split('|')[0].replace(/#|@/g, '').trim();
+      console.log(`Group Name: ${groupName}`);
 
-            if (accumulated[id]) continue;
-
-            const lines = fullText.split('\\n').map(s => s.trim()).filter(Boolean);
-            const author = lines[0] || '';
-
-            let time = '';
-            const dotIdx = lines.findIndex(l => l === '·' || l === '•' || l.startsWith('·') || l.startsWith('•') || l.endsWith('·') || l.endsWith('•'));
-            if (dotIdx > 0) {
-              time = lines[dotIdx - 1];
-            } else if (lines[1] && (lines[1].includes('小时') || lines[1].includes('小時') || lines[1].includes('分钟') || lines[1].includes('分鐘') || lines[1].includes('天') || lines[1].includes('月') || lines[1].includes('年') || lines[1].includes('昨日') || lines[1].includes('昨天') || /\\d/.test(lines[1]))) {
-              time = lines[1];
+      const extractionJs = `
+        new Promise(async (resolve) => {
+          const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+          const accumulated = {};
+          let scrolls = 0;
+          const maxScrolls = 8;
+          const text = (el) => (el?.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim();
+          function extractVisible() {
+            const cards = [...document.querySelectorAll('[role="article"]')];
+            for (const card of cards) {
+              if (card.querySelector('[role="status"]') || card.getAttribute('data-visualcompletion') === 'loading-state') continue;
+              const fullText = text(card);
+              if (!fullText) continue;
+              const links = [...card.querySelectorAll('a[href]')];
+              const postA = links.find(a => /\\/groups\\/\\d+\\/(?:permalink|posts)\\//.test(a.href || '') && !a.href.includes('comment_id=')) || links.find(a => /\\/posts\\//.test(a.href || ''));
+              const postUrl = postA?.href || '';
+              const idMatch = postUrl.match(/(?:posts|permalink)\\/(\\d+)/);
+              const id = idMatch?.[1] || postUrl || fullText.substring(0, 50);
+              if (accumulated[id]) continue;
+              const lines = fullText.split('\\n').map(s => s.trim()).filter(Boolean);
+              const author = lines[0] || '';
+              let time = '';
+              const dotIdx = lines.findIndex(l => l === '·' || l === '•' || l.startsWith('·') || l.startsWith('•') || l.endsWith('·') || l.endsWith('•'));
+              if (dotIdx > 0) time = lines[dotIdx - 1];
+              else if (lines[1] && (/\\d/.test(lines[1]) || /小时|小時|分钟|分鐘|天|月|年|昨日|昨天/.test(lines[1]))) time = lines[1];
+              if (!time) {
+                const candidates = [...card.querySelectorAll('abbr, span[aria-label], a[aria-label]')];
+                time = (candidates.map(el => el.getAttribute('aria-label') || el.textContent || '').find(Boolean) || '').trim();
+              }
+              const imageCount = [...card.querySelectorAll('img[src]')].filter(img => !(img.getAttribute('src') || '').startsWith('data:')).length;
+              accumulated[id] = { id, url: postUrl, author, time, fullText, textLines: lines.slice(0, 15), imageCount };
             }
-
-            if (!time) {
-              const timeCandidateEls = [
-                ...card.querySelectorAll('abbr'),
-                ...card.querySelectorAll('span[aria-label]'),
-                ...card.querySelectorAll('a[aria-label]')
-              ];
-              time = (timeCandidateEls.map(el => el.getAttribute('aria-label') || el.textContent || '').find(Boolean) || '').trim();
-            }
-
-            const imageUrls = [...card.querySelectorAll('img[src]')]
-              .map(img => img.getAttribute('src') || '')
-              .filter(src => src && !src.startsWith('data:'));
-
-            accumulated[id] = {
-              id,
-              url,
-              author,
-              time,
-              fullText,
-              textLines: lines.slice(0, 15),
-              imageCount: imageUrls.length,
-            };
           }
-        }
-
-        let lastScrollHeight = 0;
-        let scrollHeightsChanged = false;
-
-        extractVisible();
-
-        while (scrolls < maxScrolls) {
-          lastScrollHeight = document.documentElement.scrollHeight;
-          document.documentElement.scrollTop = document.documentElement.scrollHeight;
-          window.dispatchEvent(new Event('scroll'));
-          document.dispatchEvent(new Event('scroll'));
-          await sleep(2500);
-          if (document.documentElement.scrollHeight > lastScrollHeight) {
-            scrollHeightsChanged = true;
-          }
+          let lastScrollHeight = 0;
+          let scrollHeightsChanged = false;
           extractVisible();
-          scrolls++;
-        }
-
-        resolve(JSON.stringify({
-          posts: Object.values(accumulated),
-          scrollHeightsChanged,
-          visibilityState: document.visibilityState
-        }));
-      })
-    `;
+          while (scrolls < maxScrolls) {
+            lastScrollHeight = document.documentElement.scrollHeight;
+            document.documentElement.scrollTop = document.documentElement.scrollHeight;
+            window.dispatchEvent(new Event('scroll'));
+            document.dispatchEvent(new Event('scroll'));
+            await sleep(2500);
+            if (document.documentElement.scrollHeight > lastScrollHeight) scrollHeightsChanged = true;
+            extractVisible();
+            scrolls++;
+          }
+          resolve(JSON.stringify({ posts: Object.values(accumulated), scrollHeightsChanged, visibilityState: document.visibilityState }));
+        })
+      `;
 
     let result = { posts: [], scrollHeightsChanged: false, visibilityState: 'visible' };
     try {
@@ -329,6 +319,11 @@ async function main() {
       groupName,
       posts: filteredPosts
     });
+    } catch (e) {
+      console.error(`Failed to process Facebook group ${url}:`, e.message);
+      anyThrottleOrFailure = true;
+      reportData.push({ groupUrl: url, groupName: url, posts: [] });
+    }
   }
 
   function getPostTitleAndSummary(textLines, post) {

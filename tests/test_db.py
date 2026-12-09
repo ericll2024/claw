@@ -29,6 +29,50 @@ def test_initialize_creates_single_shared_schema(tmp_path):
     assert "ai_jobs" in tables
 
 
+def test_initialize_migrates_legacy_task_runs_business_status(tmp_path):
+    db_path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE task_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                trigger_type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                duration_ms INTEGER,
+                exit_code INTEGER,
+                stdout TEXT NOT NULL DEFAULT '',
+                stderr TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                notify_status TEXT NOT NULL DEFAULT '',
+                notify_error TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+
+    db = AppDatabase(db_path)
+    db.initialize()
+
+    with sqlite3.connect(db_path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(task_runs)")}
+
+    assert "business_status" in columns
+
+    run_id = db.start_run("mfood.token_check", trigger_type="manual")
+    db.finish_run(
+        run_id,
+        status="success",
+        exit_code=0,
+        stdout="",
+        stderr="",
+        summary="Token 有效",
+        business_status="normal",
+    )
+    assert db.get_latest_run("mfood.token_check")["business_status"] == "normal"
+
+
 def test_settings_round_trip_and_mask_secret(tmp_path):
     db = AppDatabase(tmp_path / "app.sqlite3")
     db.initialize()

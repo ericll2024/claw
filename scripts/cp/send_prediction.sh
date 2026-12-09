@@ -10,13 +10,18 @@ import json, sys
 obj=json.loads(sys.argv[1])
 plans=obj.get('plans', [])
 lines=[]
-prefix='已存在' if obj.get('mode') == 'existing' else '已生成'
-lines.append(f"第 {obj['issue_code']} 期预测{prefix}。")
-for plan in plans:
+lines.append(f"第 {obj['issue_code']} 期预测")
+label_map={
+    'main': ' 8+1:  ',
+    'reference': ' 9+1:  ',
+    'budget_500': '10+1: ',
+    'budget_1000': '11+1: '
+}
+for plan in plans[:4]:
     summary=plan.get('summary') or {}
-    label=summary.get('label', plan.get('plan_type'))
+    label=label_map.get(plan.get('plan_type'), f"{plan.get('plan_type', '')}: ")
     sample=(summary.get('sample_reds') or [''])[0]
-    lines.append(f"- {label}：红球 {sample}，蓝球 {summary.get('blues','')}，成本 {summary.get('cost',0)} 元。")
+    lines.append(f"{label}红球 {sample}，蓝球 {summary.get('blues','')}，成本 {summary.get('cost',0)} 元")
 print('\n'.join(lines))
 PY
 )

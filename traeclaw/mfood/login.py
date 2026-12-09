@@ -81,6 +81,8 @@ class MFoodLogin:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 res_body = resp.read().decode("utf-8")
                 data = json.loads(res_body)
+                if not isinstance(data, dict):
+                    return False, "mFood 返回结构无效"
 
                 code = data.get("code")
                 if isinstance(code, int) and code < 0:
@@ -88,13 +90,19 @@ class MFoodLogin:
                 if isinstance(code, str) and code.startswith("-"):
                     return False, data.get("note") or data.get("message") or f"API error code {code}"
 
+                if data.get("success") is False or data.get("ok") is False:
+                    return False, data.get("note") or data.get("message") or "mFood Token 校验失败"
+
                 payloads = [data, data.get("data"), data.get("result")]
                 for p in payloads:
                     if isinstance(p, dict):
                         user_name = p.get("userName") or p.get("name") or p.get("userId")
                         if user_name:
                             return True, str(user_name)
-                return True, "Success"
+                # A 200 response without an identifiable user is not proof of
+                # authentication. Failing closed prevents a proxy/error page
+                # from being treated as a valid Token.
+                return False, "mFood 返回成功但缺少用户身份字段"
         except urllib.error.HTTPError as exc:
             try:
                 err_body = exc.read().decode("utf-8")
@@ -185,9 +193,22 @@ class MFoodLogin:
                 raise RuntimeError(msg)
             
             res_data = resp.json()
+            if not isinstance(res_data, dict):
+                raise RuntimeError("mFood 登录返回结构无效")
             token = res_data.get("token")
-            if token:
-                self.db.set_setting("mfood.login.token", token, is_secret=True)
+            if not token and isinstance(res_data.get("data"), dict):
+                token = res_data["data"].get("token")
+            token = str(token or "").strip()
+            if len(token) < 8:
+                raise RuntimeError("mFood 登录未返回有效 Token")
+
+            # Never persist an unverified credential. This also catches a
+            # successful HTTP response containing an application error page.
+            valid, reason = self.validate_token(token)
+            if not valid:
+                raise RuntimeError(f"新 Token 校验失败：{reason}")
+            self.db.set_setting("mfood.login.token", token, is_secret=True)
+            res_data["token"] = token
             return res_data
         except Exception as exc:
             if isinstance(exc, RuntimeError):

@@ -33,6 +33,15 @@ if [ -f "web/package.json" ]; then
     cd ..
 fi
 
-# 3. Start Python Backend
+# 3. Start Python Backend and Cloudflare Tunnel
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+export PATH
+
+if command -v cloudflared &>/dev/null && [ -f "$HOME/.cloudflared/traeclaw-config.yml" ]; then
+    echo "Starting Cloudflare Tunnel for claw.mftbrp.top..."
+    pkill -f "cloudflared tunnel.*traeclaw-config" 2>/dev/null
+    cloudflared tunnel --config "$HOME/.cloudflared/traeclaw-config.yml" run traeclaw > cloudflared.log 2>&1 &
+fi
+
 echo "Starting Python Backend on port $BACKEND_PORT..."
 python3 run.py serve

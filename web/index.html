@@ -1,190 +1,670 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-TW" data-bs-theme="light">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>claw</title>
-    <link rel="stylesheet" href="/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>TraeClaw 管理後臺</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/styles.css?v=4.5.0" />
   </head>
   <body>
-    <header class="topbar">
-      <div style="display: flex; align-items: center; gap: 12px;">
-        <button id="sidebarToggleBtn" class="icon-button" title="收起/展开侧栏" type="button">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
-            <line x1="9" y1="3" x2="9" y2="21"></line>
-          </svg>
-        </button>
-        <div>
-          <h1>claw</h1>
-          <p id="subtitle" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-            <span>本地任务、结果和通知配置</span>
-            <span id="telegramListenerStatus" class="badge">Telegram 未知</span>
-          </p>
-        </div>
-      </div>
-      <div class="topbar-actions">
-        <button id="restartBtn" class="button secondary">重启服务</button>
-        <button id="refreshBtn" class="button">刷新</button>
-        <a class="button primary" href="/settings">设置</a>
-        <button id="logoutBtn" class="button secondary">退出登录</button>
-      </div>
-    </header>
-
-    <main class="layout">
-      <section class="panel agents-panel">
-        <div class="section-head">
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <h2>任务</h2>
-            <span id="agentCount" class="muted"></span>
+    <div class="app-container">
+      <!-- macOS 磨砂浮动侧边栏 -->
+      <aside class="app-sidebar" id="adminSidebar">
+        <div class="sidebar-header">
+          <div style="display: flex; align-items: center; gap: 10px; flex: 1; overflow: hidden;">
+            <div class="app-logo" style="background: none; box-shadow: none; min-width: 34px;">
+              <img src="/logo.svg" alt="TraeClaw Logo" width="34" height="34" style="border-radius: 8px; display: block;" />
+            </div>
+            <div class="brand-text-wrap" style="overflow: hidden;">
+              <div class="app-brand-title">TraeClaw</div>
+              <div class="app-brand-subtitle">Studio 控制台</div>
+            </div>
           </div>
-          <button class="icon-button" id="searchToggleBtn" title="搜索" type="button">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="11" cy="11" r="8"></circle>
-              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-            </svg>
+          <button class="sidebar-collapse-btn" id="sidebarCollapseBtn" type="button" title="收起/展開側邊欄">
+            <i class="ti ti-layout-sidebar-left-collapse" id="sidebarCollapseIcon"></i>
           </button>
         </div>
-        <div class="search-bar-wrap" id="searchBarWrap">
-          <input type="text" id="searchInput" placeholder="搜索任务..." autocomplete="off" />
-        </div>
-        <div id="agentsList" class="agents-list">
-          <div class="empty">加载中...</div>
-        </div>
-      </section>
 
-      <section class="panel detail-panel">
-        <div id="agentDetail" class="agent-detail">
-          <div class="empty">选择一个任务</div>
-        </div>
-      </section>
-    </main>
-
-    <!-- 计划设置编辑模态弹窗 -->
-    <div id="scheduleModal" class="modal-overlay">
-      <div class="modal-content" style="width: 66.6vw; max-width: 1000px; min-width: 450px;">
-        <div class="modal-header">
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <h2 id="scheduleModalTitle">计划设置</h2>
+        <nav class="sidebar-nav">
+          <!-- 1. 工作台 (一级菜单) -->
+          <div class="nav-parent-group open" data-group="workspace">
+            <button class="nav-parent-btn" type="button" data-toggle-group="workspace">
+              <span class="nav-left">
+                <span class="nav-icon" style="color: var(--apple-blue);"><i class="ti ti-briefcase"></i></span>
+                <span class="nav-title">工作台</span>
+              </span>
+              <i class="ti ti-chevron-down nav-chevron"></i>
+            </button>
+            <div class="nav-sub-list">
+              <button class="nav-sub-item-btn active" id="navTasksBtn" type="button" title="任務控制台">
+                <span class="nav-sub-icon"><i class="ti ti-layout-grid"></i></span>
+                <span class="nav-sub-title">任務控制台</span>
+              </button>
+              <!-- 任务控制台下的三级任务分类列表 -->
+              <div class="nav-task-sub-items" id="sidebarTaskNavItems">
+                <!-- 动态渲染任务分类: mFood, shence, fb, tycp, cp -->
+              </div>
+            </div>
           </div>
+
+          <!-- 2. 自動化中心 (一级菜单) -->
+          <div class="nav-parent-group" data-group="automation">
+            <button class="nav-parent-btn" type="button" data-toggle-group="automation">
+              <span class="nav-left">
+                <span class="nav-icon" style="color: var(--apple-indigo);"><i class="ti ti-robot"></i></span>
+                <span class="nav-title">自動化中心</span>
+              </span>
+              <i class="ti ti-chevron-down nav-chevron"></i>
+            </button>
+            <div class="nav-sub-list">
+              <button class="nav-sub-item-btn" id="navRunsBtn" type="button" title="執行記錄">
+                <span class="nav-sub-icon"><i class="ti ti-clock-play"></i></span>
+                <span class="nav-sub-title">執行記錄</span>
+              </button>
+              <button class="nav-sub-item-btn" id="navAlertsBtn" type="button" title="告警中心">
+                <span class="nav-sub-icon"><i class="ti ti-bell-ringing"></i></span>
+                <span class="nav-sub-title">告警中心</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 3. 業務數據 (一级菜单) -->
+          <div class="nav-parent-group" data-group="business">
+            <button class="nav-parent-btn" type="button" data-toggle-group="business">
+              <span class="nav-left">
+                <span class="nav-icon" style="color: var(--apple-orange);"><i class="ti ti-chart-dots"></i></span>
+                <span class="nav-title">業務數據</span>
+              </span>
+              <i class="ti ti-chevron-down nav-chevron"></i>
+            </button>
+            <div class="nav-sub-list">
+              <button class="nav-sub-item-btn" id="navSsqBtn" type="button" title="雙色球">
+                <span class="nav-sub-icon" style="color: var(--apple-red);"><i class="ti ti-circle-filled"></i></span>
+                <span class="nav-sub-title">雙色球走勢</span>
+              </button>
+              <button class="nav-sub-item-btn" id="navDltBtn" type="button" title="超級大樂透">
+                <span class="nav-sub-icon" style="color: var(--apple-blue);"><i class="ti ti-circle-filled"></i></span>
+                <span class="nav-sub-title">超級大樂透</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 4. 訊息與 AI (一级菜单) -->
+          <div class="nav-parent-group" data-group="ai">
+            <button class="nav-parent-btn" type="button" data-toggle-group="ai">
+              <span class="nav-left">
+                <span class="nav-icon" style="color: var(--apple-purple);"><i class="ti ti-sparkles"></i></span>
+                <span class="nav-title">訊息與 AI</span>
+              </span>
+              <i class="ti ti-chevron-down nav-chevron"></i>
+            </button>
+            <div class="nav-sub-list">
+              <button class="nav-sub-item-btn" id="navTelegramBtn" type="button" title="Telegram 訊息">
+                <span class="nav-sub-icon" style="color: var(--apple-teal);"><i class="ti ti-brand-telegram"></i></span>
+                <span class="nav-sub-title">Telegram 訊息</span>
+              </button>
+              <button class="nav-sub-item-btn" id="navAiBtn" type="button" title="AI 作業">
+                <span class="nav-sub-icon" style="color: var(--apple-purple);"><i class="ti ti-wand"></i></span>
+                <span class="nav-sub-title">AI 作業</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 5. 系統管理 (一级菜单) -->
+          <div class="nav-parent-group" data-group="system">
+            <button class="nav-parent-btn" type="button" data-toggle-group="system">
+              <span class="nav-left">
+                <span class="nav-icon" style="color: var(--apple-text-secondary);"><i class="ti ti-settings-2"></i></span>
+                <span class="nav-title">系統管理</span>
+              </span>
+              <i class="ti ti-chevron-down nav-chevron"></i>
+            </button>
+            <div class="nav-sub-list">
+              <button class="nav-sub-item-btn" id="navSettingsBtn" type="button" title="設定中心">
+                <span class="nav-sub-icon"><i class="ti ti-adjustments-horizontal"></i></span>
+                <span class="nav-sub-title">設定中心</span>
+              </button>
+              <button class="nav-sub-item-btn" id="navHealthBtn" type="button" title="系統健康">
+                <span class="nav-sub-icon" style="color: var(--apple-green);"><i class="ti ti-heart-rate-monitor"></i></span>
+                <span class="nav-sub-title">系統健康</span>
+              </button>
+            </div>
+          </div>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="sidebar-user">
+            <div class="sidebar-avatar">L</div>
+            <div class="sidebar-username">llzh</div>
+          </div>
+          <button class="icon-btn" id="themeToggleBtn" title="切換明亮/暗黑模式" type="button">
+            <i class="ti ti-moon" id="themeToggleIcon"></i>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 主窗口区域 -->
+      <div class="app-main">
+        <!-- 顶部磨砂标题栏 -->
+        <header class="app-header">
+          <div class="header-left">
+            <button class="sidebar-toggle-btn" id="sidebarToggleBtn" type="button">
+              <i class="ti ti-menu-2"></i>
+            </button>
+            <div class="breadcrumb-trail">
+              <span class="bc-root">TraeClaw</span>
+              <span class="bc-sep">/</span>
+              <span class="bc-active" id="breadcrumbTag">任務控制台</span>
+            </div>
+          </div>
+
+          <div class="header-right">
+            <!-- Telegram 呼吸灯药丸 -->
+            <div class="status-pill" id="headerTelegramStatusBadge">
+              <div class="status-dot"></div>
+              <span>Telegram 監聽中</span>
+            </div>
+
+            <!-- 登出胶囊按钮 -->
+            <button class="logout-pill-btn" id="logoutBtn" type="button">
+              <i class="ti ti-power"></i> 登出
+            </button>
+          </div>
+        </header>
+
+        <!-- 页面主体内容 -->
+        <main class="app-content">
+          <!-- 1. 任務控制台 View (全宽 Apple Card 呈现，子任务分类在左侧导航) -->
+          <div id="viewTasks" class="vben-view-panel">
+            <div class="apple-card" style="width: 100%;">
+              <div class="apple-card-body" id="agentDetail" style="padding: 22px;">
+                <div class="empty">載入任務控制台中...</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2. 雙色球開獎記錄 View -->
+          <div id="viewSSQ" class="vben-view-panel" style="display: none;">
+            <div class="apple-card">
+              <div class="apple-card-header">
+                <div>
+                  <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <h3 class="apple-card-title" style="margin: 0;">
+                      <span style="color: var(--apple-red);">●</span> 雙色球矩陣走勢
+                    </h3>
+                    <span id="ssqLastSyncWrap" class="sync-time-badge" style="display: none;">
+                      <i class="ti ti-clock"></i> <span id="ssqLastSyncText">最新拉取：-</span>
+                    </span>
+                  </div>
+                  <div class="apple-card-subtitle">紅球 33 選 6、藍球 16 選 1 的號碼走勢矩陣、遺漏與多維度統計分析。</div>
+                </div>
+                <div style="display: flex; align-items: center; gap: 10px;">
+                  <span id="ssqFetchMsg" style="display: none;"></span>
+                  <div class="segmented-control">
+                    <button id="ssqTabMatrix" type="button" class="active">走勢網格</button>
+                    <button id="ssqTabOmission" type="button">號碼遺漏</button>
+                  </div>
+                  <button id="manualFetchSsqBtn" class="button primary">
+                    <i class="ti ti-refresh"></i> 拉取最新開獎
+                  </button>
+                </div>
+              </div>
+              <div class="apple-card-body">
+                <div id="ssqMatrixView" class="dlt-matrix-shell">
+                  <div class="empty">載入雙色球走勢中...</div>
+                </div>
+                <div id="ssqOmissionView" style="display: none;">
+                  <div class="empty">載入遺漏數據中...</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. 超級大樂透走勢 View -->
+          <div id="viewDLT" class="vben-view-panel" style="display: none;">
+            <div class="apple-card">
+              <div class="apple-card-header">
+                <div>
+                  <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <h3 class="apple-card-title" style="margin: 0;">
+                      <span style="color: var(--apple-blue);">●</span> 超級大樂透矩陣走勢
+                    </h3>
+                    <span id="dltLastSyncWrap" class="sync-time-badge" style="display: none;">
+                      <i class="ti ti-clock"></i> <span id="dltLastSyncText">最新拉取：-</span>
+                    </span>
+                  </div>
+                  <div class="apple-card-subtitle">前區 35 選 5、後區 12 選 2 的號碼走勢矩陣、遺漏與熱冷分析。</div>
+                </div>
+                <div style="display: flex; align-items: center; gap: 10px;">
+                  <span id="dltFetchMsg" style="display: none;"></span>
+                  <div class="segmented-control">
+                    <button id="dltTabMatrix" type="button" class="active">走勢網格</button>
+                    <button id="dltTabOmission" type="button">號碼遺漏</button>
+                  </div>
+                  <button id="manualFetchDltBtn" class="button primary">
+                    <i class="ti ti-refresh"></i> 拉取最新開獎
+                  </button>
+                </div>
+              </div>
+              <div class="apple-card-body">
+                <div id="dltMatrixView" class="dlt-matrix-shell">
+                  <div class="empty">載入大樂透走勢中...</div>
+                </div>
+                <div id="dltOmissionView" style="display: none;">
+                  <div class="empty">載入遺漏數據中...</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4. 執行記錄 View -->
+          <div id="viewRuns" class="vben-view-panel" style="display: none;">
+            <div class="apple-card">
+              <div class="apple-card-header">
+                <div>
+                  <h3 class="apple-card-title"><i class="ti ti-history" style="color: var(--apple-indigo);"></i> 全局執行記錄</h3>
+                  <div class="apple-card-subtitle">彙總各任務分類最近的自動化與手動執行結果。</div>
+                </div>
+                <button id="refreshGlobalRunsBtn" class="button" type="button">
+                  <i class="ti ti-refresh"></i> 重新整理
+                </button>
+              </div>
+              <div class="apple-card-body">
+                <!-- 筛选工具栏 -->
+                <div class="runs-filter-toolbar">
+                  <div style="display: flex; flex-wrap: wrap; gap: 14px; align-items: center;">
+                    <div style="display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; white-space: nowrap;">
+                      <label style="font-size: 12.5px; color: var(--apple-text-secondary); font-weight: 500; white-space: nowrap; flex-shrink: 0; margin: 0;">分類：</label>
+                      <select id="globalFilterAgent" class="input small-select" style="min-width: 110px; height: 32px; font-size: 12.5px;">
+                        <option value="all">全部分類</option>
+                        <option value="cp">双色球 (cp)</option>
+                        <option value="tycp">大乐透 (tycp)</option>
+                        <option value="mFood">mFood</option>
+                        <option value="shence">神策 (shence)</option>
+                        <option value="fb">Facebook (fb)</option>
+                      </select>
+                    </div>
+                    <div style="display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; white-space: nowrap;">
+                      <label style="font-size: 12.5px; color: var(--apple-text-secondary); font-weight: 500; white-space: nowrap; flex-shrink: 0; margin: 0;">狀態：</label>
+                      <select id="globalFilterStatus" class="input small-select" style="min-width: 95px; height: 32px; font-size: 12.5px;">
+                        <option value="all">全部狀態</option>
+                        <option value="success">成功</option>
+                        <option value="failed">失敗</option>
+                      </select>
+                    </div>
+                    <div style="display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; white-space: nowrap;">
+                      <label style="font-size: 12.5px; color: var(--apple-text-secondary); font-weight: 500; white-space: nowrap; flex-shrink: 0; margin: 0;">觸發：</label>
+                      <select id="globalFilterTrigger" class="input small-select" style="min-width: 95px; height: 32px; font-size: 12.5px;">
+                        <option value="all">全部觸發</option>
+                        <option value="schedule">定時</option>
+                        <option value="manual">手動</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="globalRunsContainer" class="admin-global-list">
+                  <div class="empty">載入執行記錄中...</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5. 告警中心 View -->
+          <div id="viewAlerts" class="vben-view-panel" style="display: none;">
+            <div class="apple-card">
+              <div class="apple-card-header">
+                <div>
+                  <h3 class="apple-card-title"><i class="ti ti-alert-triangle" style="color: var(--apple-orange);"></i> 系統告警中心</h3>
+                  <div class="apple-card-subtitle">集中查看失敗任務、配置缺失與最近異常結果。</div>
+                </div>
+                <button id="refreshGlobalAlertsBtn" class="button" type="button">
+                  <i class="ti ti-refresh"></i> 重新整理
+                </button>
+              </div>
+              <div class="apple-card-body">
+                <div id="globalAlertsContainer" class="admin-global-list">
+                  <div class="empty">載入告警中...</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 6. Telegram 訊息 View -->
+          <div id="viewTelegram" class="vben-view-panel" style="display: none;">
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; flex-shrink: 0;">
+              <div class="apple-card" style="padding: 14px 18px; display: flex; align-items: center; gap: 12px;">
+                <div class="app-logo" style="background: linear-gradient(135deg, #30b0c7, #0071e3);"><i class="ti ti-robot"></i></div>
+                <div>
+                  <div style="font-size: 11.5px; color: var(--apple-text-secondary);">Bot 帳號</div>
+                  <div style="font-size: 15px; font-weight: 700; color: var(--apple-text);" id="adminTelegramBot">-</div>
+                </div>
+              </div>
+              <div class="apple-card" style="padding: 14px 18px; display: flex; align-items: center; gap: 12px;">
+                <div class="app-logo" style="background: linear-gradient(135deg, #ff9500, #ff5e3a);"><i class="ti ti-message-share"></i></div>
+                <div>
+                  <div style="font-size: 11.5px; color: var(--apple-text-secondary);">默認通知 Chat ID</div>
+                  <div style="font-size: 15px; font-weight: 700; color: var(--apple-text); font-family: 'SF Mono', monospace;" id="adminTelegramDefaultChat">-</div>
+                </div>
+              </div>
+              <div class="apple-card" style="padding: 14px 18px; display: flex; align-items: center; gap: 12px;">
+                <div class="app-logo" style="background: linear-gradient(135deg, #5856d6, #af52de);"><i class="ti ti-clock"></i></div>
+                <div>
+                  <div style="font-size: 11.5px; color: var(--apple-text-secondary);">最後輪詢時間</div>
+                  <div style="font-size: 14px; font-weight: 700; color: var(--apple-text);" id="adminTelegramLastPoll">-</div>
+                </div>
+              </div>
+              <div class="apple-card" style="padding: 14px 18px; display: flex; align-items: center; gap: 12px;">
+                <div class="app-logo" style="background: linear-gradient(135deg, #34c759, #30b0c7);"><i class="ti ti-activity"></i></div>
+                <div>
+                  <div style="font-size: 11.5px; color: var(--apple-text-secondary);">監聽狀態</div>
+                  <div style="margin-top: 2px;"><span id="adminTelegramBadge" class="badge bg-success-lt">運行中</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div id="adminTelegramErrorCard" class="apple-card" style="display:none; padding: 12px 16px; border-color: rgba(255, 59, 48, 0.3); background: var(--apple-red-subtle); flex-shrink: 0;">
+              <div style="font-weight: 700; color: var(--apple-red); font-size: 13px;">最近 Telegram 錯誤</div>
+              <div id="adminTelegramError" style="font-size: 12.5px; color: var(--apple-text); margin-top: 4px;"></div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1.3fr 1fr; gap: 14px; flex: 1 1 0%; min-height: 0; overflow: hidden;">
+              <!-- 左侧：最新收到的消息 -->
+              <div class="apple-card telegram-updates-card" style="display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden;">
+                <div class="apple-card-header">
+                  <div>
+                    <h3 class="apple-card-title"><i class="ti ti-message-dots" style="color: var(--apple-teal);"></i> 收到的最新訊息</h3>
+                    <div class="apple-card-subtitle">最近 50 筆群組或私聊指令與消息。</div>
+                  </div>
+                  <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <span id="adminTelegramPollMsg" style="font-size: 12px; color: var(--apple-text-secondary);"></span>
+                    <button id="adminToggleTelegramBtn" class="button primary small" type="button">開始監聽</button>
+                    <button id="adminPollTelegramBtn" class="button small" type="button">手動拉取</button>
+                    <button id="refreshAdminTelegramBtn" class="button small" type="button"><i class="ti ti-refresh"></i></button>
+                  </div>
+                </div>
+                <div class="apple-card-body" style="flex: 1 1 0%; min-height: 0; overflow-y: auto; padding: 12px 16px;">
+                  <div id="adminUpdatesList" class="updates-list">
+                    <div class="empty">載入訊息中...</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 右侧：发送测试消息 & Bot 指令速查 -->
+              <div style="display: flex; flex-direction: column; gap: 14px; height: 100%; min-height: 0; overflow-y: auto; padding-right: 4px; padding-bottom: 24px;">
+                <!-- 1. 发送交互消息 -->
+                <div class="apple-card" style="flex-shrink: 0; overflow: visible;">
+                  <div class="apple-card-header">
+                    <div>
+                      <h3 class="apple-card-title"><i class="ti ti-send" style="color: var(--apple-blue);"></i> 發送測試訊息</h3>
+                      <div class="apple-card-subtitle">向指定 Telegram Chat ID 或全局群發送即時通知。</div>
+                    </div>
+                  </div>
+                  <form id="adminSendTelegramForm" class="apple-card-body" style="padding: 16px 20px 20px 20px; display: flex; flex-direction: column; gap: 12px; overflow: visible;">
+                    <div class="form-group-row" style="margin-bottom: 0;">
+                      <label style="font-size: 12px; font-weight: 600;">目標 Chat ID</label>
+                      <input id="adminSendChatId" type="text" class="input" placeholder="留空使用默認 Chat ID" style="font-size: 12.5px; height: 34px;" />
+                    </div>
+                    <div class="form-group-row" style="margin-bottom: 0;">
+                      <label style="font-size: 12px; font-weight: 600;">訊息內容 (支援 HTML)</label>
+                      <textarea id="adminSendText" class="input" rows="3" placeholder="請輸入要發送的訊息內容..." style="font-size: 12.5px; padding: 8px 12px; resize: vertical; min-height: 70px;"></textarea>
+                    </div>
+                    <!-- 快捷模版 -->
+                    <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+                      <span style="font-size: 11.5px; color: var(--apple-text-secondary);">快捷模版:</span>
+                      <button type="button" class="button small text" data-quick-msg="🔔 <b>TraeClaw 系統測試通知</b>&#10;服務運行正常，雙向通訊已接通。">🔔 系統測試</button>
+                      <button type="button" class="button small text" data-quick-msg="📊 <b>TraeClaw 任務運行概況</b>&#10;請點擊後臺查看最新自動化執行日誌。">📊 運行報告</button>
+                      <button type="button" class="button small text" data-quick-msg="🎱 <b>雙色球開獎同步提醒</b>&#10;最新期號數據已拉取完畢。">🎱 雙色球</button>
+                    </div>
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--apple-border-subtle);">
+                      <span id="adminSendResultMsg" style="font-size: 12px;"></span>
+                      <button id="adminSendMsgBtn" class="button primary" type="submit" style="height: 36px; padding: 0 18px; font-size: 13px; font-weight: 600;">
+                        <i class="ti ti-send"></i> 立即發送
+                      </button>
+                    </div>
+                  </form>
+                </div>
+
+                <!-- 2. Bot 交互指令速查 -->
+                <div class="apple-card" style="flex-shrink: 0;">
+                  <div class="apple-card-header">
+                    <div>
+                      <h3 class="apple-card-title"><i class="ti ti-command" style="color: var(--apple-purple);"></i> Bot 常用交互指令</h3>
+                      <div class="apple-card-subtitle">在群聊或私聊中向 Bot 發送以下命令即可觸發功能：</div>
+                    </div>
+                  </div>
+                  <div class="apple-card-body" style="padding: 14px 18px; font-size: 12.5px; line-height: 1.6; display: flex; flex-direction: column; gap: 8px; overflow-y: auto;">
+                    <div style="display: flex; align-items: baseline; gap: 8px;">
+                      <code style="background: var(--apple-card-subtle); padding: 2px 6px; border-radius: 4px; font-weight: 700; color: var(--apple-blue);">/status</code>
+                      <span style="color: var(--apple-text);">查看系統健康度、定時觸發器與所有任務狀態</span>
+                    </div>
+                    <div style="display: flex; align-items: baseline; gap: 8px;">
+                      <code style="background: var(--apple-card-subtle); padding: 2px 6px; border-radius: 4px; font-weight: 700; color: var(--apple-indigo);">/runs</code>
+                      <span style="color: var(--apple-text);">查看全域最近 10 筆自動化任務的執行成功/失敗記錄</span>
+                    </div>
+                    <div style="display: flex; align-items: baseline; gap: 8px;">
+                      <code style="background: var(--apple-card-subtle); padding: 2px 6px; border-radius: 4px; font-weight: 700; color: var(--apple-red);">/ssq</code>
+                      <span style="color: var(--apple-text);">查詢雙色球最新開獎號碼、和值與多維度統計</span>
+                    </div>
+                    <div style="display: flex; align-items: baseline; gap: 8px;">
+                      <code style="background: var(--apple-card-subtle); padding: 2px 6px; border-radius: 4px; font-weight: 700; color: var(--apple-teal);">/dlt</code>
+                      <span style="color: var(--apple-text);">查詢超級大樂透最新號碼與前/後區矩陣</span>
+                    </div>
+                    <div style="display: flex; align-items: baseline; gap: 8px;">
+                      <code style="background: var(--apple-card-subtle); padding: 2px 6px; border-radius: 4px; font-weight: 700; color: var(--apple-orange);">/run &lt;taskId&gt;</code>
+                      <span style="color: var(--apple-text);">手動觸發指定任務立即執行（如 <code>/run cp.predict</code>）</span>
+                    </div>
+                    <div style="display: flex; align-items: baseline; gap: 8px;">
+                      <code style="background: var(--apple-card-subtle); padding: 2px 6px; border-radius: 4px; font-weight: 700; color: var(--apple-purple);">@Bot &lt;需求&gt;</code>
+                      <span style="color: var(--apple-text);">呼叫 AI 助理分析任務代碼、修復問題並自動部署</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 7. AI 作業 View -->
+          <div id="viewAi" class="vben-view-panel" style="display: none;">
+            <div class="apple-card">
+              <div class="apple-card-header">
+                <div>
+                  <h3 class="apple-card-title"><i class="ti ti-sparkles" style="color: var(--apple-purple);"></i> AI 作業執行日誌</h3>
+                  <div class="apple-card-subtitle">查看 Telegram AI 作業指令、代碼修改、驗證結果和重試狀態。</div>
+                </div>
+                <button id="refreshAdminAiBtn" class="button" type="button">
+                  <i class="ti ti-refresh"></i> 重新整理
+                </button>
+              </div>
+              <div class="apple-card-body">
+                <div id="adminAiJobsList" class="updates-list">
+                  <div class="empty">載入 AI 作業中...</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 8. 系統健康 View -->
+          <div id="viewHealth" class="vben-view-panel" style="display: none;">
+            <div class="apple-card">
+              <div class="apple-card-header">
+                <div>
+                  <h3 class="apple-card-title"><i class="ti ti-heart-rate-monitor" style="color: var(--apple-green);"></i> 系統健康診斷</h3>
+                  <div class="apple-card-subtitle">集中檢查 API、Telegram 監控、Cron 觸發器與 mFood Token 連通性。</div>
+                </div>
+                <div style="display: flex; gap: 8px;">
+                  <button id="healthTestBtn" class="button primary" type="button"><i class="ti ti-bolt"></i> 測試連線</button>
+                  <button id="healthRefreshBtn" class="button" type="button"><i class="ti ti-refresh"></i> 重新整理</button>
+                  <button id="healthRestartBtn" class="button danger" type="button"><i class="ti ti-rotate"></i> 重啟服務</button>
+                </div>
+              </div>
+              <div class="apple-card-body">
+                <div id="healthTestMsg" style="margin-bottom: 12px;"></div>
+                <div id="healthStatusGrid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px;">
+                  <div class="empty">載入系統健康狀態中...</div>
+                </div>
+              </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px;">
+              <div class="apple-card">
+                <div class="apple-card-header">
+                  <h4 class="apple-card-title">Telegram 監控</h4>
+                  <span id="healthTelegramBadge" class="badge bg-secondary-lt">未檢查</span>
+                </div>
+                <div class="apple-card-body" id="healthTelegramDetails">載入中...</div>
+              </div>
+              <div class="apple-card">
+                <div class="apple-card-header">
+                  <h4 class="apple-card-title">mFood Token 監控</h4>
+                  <span id="healthMFoodBadge" class="badge bg-secondary-lt">未檢查</span>
+                </div>
+                <div class="apple-card-body">
+                  <div id="healthMFoodDetails">載入中...</div>
+                  <div style="margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--apple-border-subtle); display: flex; align-items: center; gap: 8px;">
+                    <button id="healthMFoodCheckBtn" class="button primary" type="button"><i class="ti ti-check"></i> 立即檢查 Token</button>
+                    <span id="healthMFoodCheckMsg" style="font-size: 12px; color: var(--apple-text-secondary);"></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 9. 設定中心 View -->
+          <div id="viewSettings" class="vben-view-panel" style="display: none;">
+            <iframe id="settingsIframe" src="/settings" title="設定中心" style="width: 100%; height: calc(100vh - 100px); border: none; border-radius: var(--apple-radius-lg);"></iframe>
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <!-- 模态弹窗 1：计划设置编辑弹窗 -->
+    <div id="scheduleModal" class="modal-overlay">
+      <div class="modal-content" style="width: 680px;">
+        <div class="modal-header">
+          <h2 id="scheduleModalTitle"><i class="ti ti-calendar-time" style="color: var(--apple-blue);"></i> 計劃設置</h2>
           <button id="closeScheduleModalBtn" class="modal-close-btn" type="button">&times;</button>
         </div>
-        <div class="modal-body form" id="scheduleModalBody">
-          <!-- 计划编辑表单将动态生成于此 -->
-        </div>
+        <div class="modal-body" id="scheduleModalBody"></div>
       </div>
     </div>
 
-    <!-- 工作流详情模态弹窗 -->
+    <!-- 模态弹窗 2：任务工作流详情弹窗 -->
     <div id="workflowModal" class="modal-overlay">
-      <div class="modal-content" style="max-width: 560px;">
+      <div class="modal-content" style="width: 560px;">
         <div class="modal-header">
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <h2 id="workflowModalTitle">任务工作流</h2>
-          </div>
+          <h2 id="workflowModalTitle"><i class="ti ti-git-fork" style="color: var(--apple-blue);"></i> 任務工作流步驟</h2>
           <button id="closeWorkflowModalBtn" class="modal-close-btn" type="button">&times;</button>
         </div>
-        <div class="modal-body" id="workflowModalBody" style="padding: 20px; overflow-y: auto; max-height: 70vh;">
-          <!-- 工作流步骤将动态生成于此 -->
-        </div>
+        <div class="modal-body" id="workflowModalBody"></div>
       </div>
     </div>
 
-    <!-- 警报详情模态弹窗 -->
+    <!-- 模态弹窗 3：警报详情弹窗 -->
     <div id="alertModal" class="modal-overlay">
-      <div class="modal-content" style="max-width: 600px;">
+      <div class="modal-content" style="width: 580px;">
         <div class="modal-header">
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <h2 id="alertModalTitle">警报原因分析</h2>
-          </div>
+          <h2 id="alertModalTitle"><i class="ti ti-alert-triangle" style="color: var(--apple-orange);"></i> 警報原因分析</h2>
           <button id="closeAlertModalBtn" class="modal-close-btn" type="button">&times;</button>
         </div>
-        <div class="modal-body" id="alertModalBody" style="padding: 20px; overflow-y: auto; max-height: 70vh;">
-          <!-- 警报详情将动态生成于此 -->
-        </div>
+        <div class="modal-body" id="alertModalBody"></div>
       </div>
     </div>
 
-    <!-- 运行日志模态弹窗 -->
+    <!-- 模态弹窗 4：运行日志弹窗 -->
     <div id="runLogModal" class="modal-overlay">
-      <div class="modal-content" style="max-width: 800px; width: 90%;">
+      <div class="modal-content" style="width: 820px;">
         <div class="modal-header">
+          <h2 id="runLogModalTitle"><i class="ti ti-terminal-2" style="color: var(--apple-blue);"></i> 運行日誌輸出</h2>
           <div style="display: flex; align-items: center; gap: 8px;">
-            <h2 id="runLogModalTitle">运行日志</h2>
+            <button id="copyRunLogBtn" class="button small" type="button" style="height: 26px; padding: 0 8px; font-size: 11.5px;">
+              <i class="ti ti-copy"></i> 複製日誌
+            </button>
+            <button id="closeRunLogModalBtn" class="modal-close-btn" type="button">&times;</button>
           </div>
-          <button id="closeRunLogModalBtn" class="modal-close-btn" type="button">&times;</button>
         </div>
-        <div class="modal-body" id="runLogModalBody" style="padding: 20px; overflow-y: auto; max-height: 70vh; font-family: monospace; white-space: pre-wrap; font-size: 13px; background: #1e1e1e; color: #d4d4d4; border-radius: 4px; text-align: left;">
-          <!-- 日志内容将动态生成于此 -->
+        <div class="modal-body" style="padding: 14px;">
+          <div class="terminal-window">
+            <div class="terminal-header-bar">
+              <div class="terminal-dots">
+                <span class="terminal-dot red"></span>
+                <span class="terminal-dot yellow"></span>
+                <span class="terminal-dot green"></span>
+              </div>
+              <span style="font-size: 11px; color: #8a8f9e; font-family: monospace;">traeclaw-task-runner</span>
+              <span style="width: 40px;"></span>
+            </div>
+            <div id="runLogModalBody" style="padding: 16px; color: #e2e8f0; font-family: 'SF Mono', Monaco, Menlo, Consolas, monospace; max-height: 60vh; overflow-y: auto; white-space: pre-wrap; font-size: 12.5px; line-height: 1.6;"></div>
+          </div>
         </div>
       </div>
     </div>
 
-    <!-- 任务配置模态弹窗 -->
+    <!-- 模态弹窗 5：任务配置 JSON 编辑弹窗 -->
     <div id="configModal" class="modal-overlay">
-      <div class="modal-content" style="max-width: 600px; width: 90%;">
+      <div class="modal-content" style="width: 640px;">
         <div class="modal-header">
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <h2 id="configModalTitle">任务配置</h2>
-          </div>
+          <h2 id="configModalTitle"><i class="ti ti-code" style="color: var(--apple-blue);"></i> 任務自訂配置</h2>
           <button id="closeConfigModalBtn" class="modal-close-btn" type="button">&times;</button>
         </div>
-        <form id="configForm" style="padding: 20px; display: flex; flex-direction: column; gap: 12px; text-align: left;">
-          <div id="toolSelectContainer" style="display: none; flex-direction: column; gap: 6px;">
-            <label for="taskToolSelect" style="font-size: 13px; font-weight: 600; color: #2b3542;">网页抓取工具 (Web Scraping Tool):</label>
-            <select id="taskToolSelect" style="padding: 8px 12px; font-size: 13px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: #2b3542;">
-              <option value="ego-browser">ego-browser (Ego Browser 自动化工具)</option>
-              <option value="bsk">bsk (BrowserSkill 自动化工具)</option>
-              <option value="playwright">playwright (Playwright 独立浏览器)</option>
+        <form id="configForm" class="modal-body" style="display: flex; flex-direction: column; gap: 12px; padding: 18px 22px;">
+          <div id="toolSelectContainer" style="display: none; flex-direction: column; gap: 6px; padding: 10px 12px; background: var(--apple-card-subtle); border-radius: var(--apple-radius-sm); border: 1px solid var(--apple-border-subtle);">
+            <label for="taskToolSelect" style="font-size: 12.5px; font-weight: 600; color: var(--apple-text);">網頁抓取引擎 (Web Scraping Engine):</label>
+            <select id="taskToolSelect" class="input" style="height: 32px; font-size: 12.5px;">
+              <option value="ego-browser">ego-browser (Ego Browser 自動化引擎)</option>
+              <option value="bsk">bsk (BrowserSkill 自動化工具)</option>
+              <option value="playwright">playwright (Playwright 獨立瀏覽器)</option>
             </select>
           </div>
-          <div style="font-size: 13px; color: var(--muted); line-height: 1.4;">
-            您可以直接在下方以 JSON 格式编辑此子任务的外部配置（例如商户 ID、门店 ID 等）：
+          <div style="font-size: 13px; color: var(--apple-text-secondary); line-height: 1.4;">
+            請直接以 JSON 格式編輯此子任務的自定義參數配置（如商戶 ID、門店清單等）：
           </div>
-          <textarea id="configTextarea" style="width: 100%; height: 350px; font-family: monospace; font-size: 13px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; box-sizing: border-box; resize: vertical; background: #f8f9fa; color: #2b3542;" placeholder="请输入有效的 JSON 配置..."></textarea>
-          <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px;">
+          <textarea id="configTextarea" class="input" style="height: 300px; font-family: 'SF Mono', Monaco, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.5; padding: 12px; resize: vertical;" placeholder="請輸入有效的 JSON 配置..."></textarea>
+          <div style="display: flex; justify-content: flex-end; gap: 10px; padding-top: 8px; border-top: 1px solid var(--apple-border-subtle);">
             <button class="button" id="cancelConfigBtn" type="button">取消</button>
-            <button class="button primary" id="saveConfigBtn" type="submit">保存配置</button>
+            <button class="button primary" id="saveConfigBtn" type="submit">
+              <i class="ti ti-check"></i> 保存配置
+            </button>
           </div>
         </form>
       </div>
     </div>
 
-    <!-- 运行一次确认模态弹窗 -->
+    <!-- 模态弹窗 6：运行一次确认弹窗 -->
     <div id="runConfirmModal" class="modal-overlay">
-      <div class="modal-content" style="max-width: 400px;">
+      <div class="modal-content" style="width: 400px;">
         <div class="modal-header">
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <h2 id="runConfirmModalTitle">确认运行</h2>
-          </div>
+          <h2 id="runConfirmModalTitle"><i class="ti ti-player-play" style="color: var(--apple-blue);"></i> 確認運行任務</h2>
           <button id="closeRunConfirmModalBtn" class="modal-close-btn" type="button">&times;</button>
         </div>
-        <div class="modal-body form" style="display: flex; flex-direction: column; gap: 12px; padding-top: 8px;">
-          <p id="runConfirmMessage" style="margin: 0; font-size: 14px; color: var(--text);">是否确认运行该任务？</p>
-          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; font-size: 14px; margin-top: 8px;">
-            <input type="checkbox" id="runSendToTelegram" style="margin: 0;" />
-            <span>发送通知到 Telegram</span>
+        <div class="modal-body">
+          <p id="runConfirmMessage" style="font-size: 14.5px; margin: 0 0 16px; color: var(--apple-text);">是否確認手動觸發運行該任務？</p>
+          <label style="display: flex; align-items: center; gap: 8px; font-size: 13.5px; cursor: pointer; user-select: none; margin-bottom: 18px;">
+            <input type="checkbox" id="runSendToTelegram" style="width: 16px; height: 16px;" />
+            <span>同步發送執行結果到 Telegram</span>
           </label>
-          <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; border-top: 1px solid var(--line); padding-top: 12px;">
-            <button id="cancelRunBtn" class="button secondary" type="button" style="background-color: var(--line); color: var(--text);">取消</button>
-            <button id="confirmRunBtn" class="button" type="button">运行</button>
+          <div style="display: flex; justify-content: flex-end; gap: 8px; padding-top: 12px; border-top: 1px solid var(--apple-border-subtle);">
+            <button id="cancelRunBtn" class="button" type="button">取消</button>
+            <button id="confirmRunBtn" class="button primary" type="button">
+              <i class="ti ti-player-play"></i> 立即執行
+            </button>
           </div>
-        </div>
-    <!-- 运行详情模态弹窗 -->
-    <div id="runDetailsModal" class="modal-overlay">
-      <div class="modal-content" style="width: 75vw; max-width: 900px; min-width: 450px;">
-        <div class="modal-header">
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <h2 id="runDetailsModalTitle">运行详情</h2>
-          </div>
-          <button id="closeRunDetailsModalBtn" class="modal-close-btn" type="button">&times;</button>
-        </div>
-        <div class="modal-body" id="runDetailsModalBody" style="padding: 20px; overflow-y: auto; max-height: 75vh;">
-          <!-- 运行详情将动态生成于此 -->
         </div>
       </div>
     </div>
 
-    <script src="/app.js"></script>
+    <!-- 模态弹窗 7：运行详情弹窗 -->
+    <div id="runDetailsModal" class="modal-overlay">
+      <div class="modal-content" style="width: 780px;">
+        <div class="modal-header">
+          <h2 id="runDetailsModalTitle"><i class="ti ti-file-analytics" style="color: var(--apple-blue);"></i> 運行詳情</h2>
+          <button id="closeRunDetailsModalBtn" class="modal-close-btn" type="button">&times;</button>
+        </div>
+        <div class="modal-body" id="runDetailsModalBody" style="max-height: 75vh; overflow-y: auto;"></div>
+      </div>
+    </div>
+
+    <script src="/app.js?v=4.5.0"></script>
   </body>
 </html>

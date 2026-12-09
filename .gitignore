@@ -36,15 +36,15 @@ MANIFEST
 
 # Databases and State
 *.sqlite3
-!data/traeclaw.sqlite3
 *.db
 *.sqlite
 data/*
-!data/traeclaw.sqlite3
 state/
+d1_seed.sql
 
 tmp/
 **/cache.json
 **/defaults.json
 node_modules/
 web/node_modules/
+.wrangler/

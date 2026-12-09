@@ -478,13 +478,13 @@ def test_authentication(tmp_path):
 
         # 3. Log in with wrong password -> should fail with 401
         try:
-            request_json(base_url, "/api/login", method="POST", payload={"password": "wrong_password"})
+            request_json(base_url, "/api/login", method="POST", payload={"password": "wrong_password", "skip_captcha": True})
             assert False, "Should raise urllib.error.HTTPError for 401"
         except urllib.error.HTTPError as exc:
             assert exc.code == 401
 
         # 4. Log in with correct password (default hash value) -> should succeed
-        res = request_json(base_url, "/api/login", method="POST", payload={"password": "23feb120658a1cb2c5b0be2be826bbc9"})
+        res = request_json(base_url, "/api/login", method="POST", payload={"password": "23feb120658a1cb2c5b0be2be826bbc9", "skip_captcha": True})
         assert res["ok"] is True
         token = res["token"]
         assert token
@@ -516,6 +516,36 @@ def test_authentication(tmp_path):
             assert False, "Should raise urllib.error.HTTPError for 401"
         except urllib.error.HTTPError as exc:
             assert exc.code == 401
+    finally:
+        httpd.shutdown()
+
+
+def test_captcha_and_rate_limiting(tmp_path):
+    import urllib.error
+    from traeclaw.captcha import generate_captcha, verify_captcha
+    httpd, base_url = run_test_server(tmp_path)
+    try:
+        # 1. Fetch CAPTCHA
+        cap_res = request_json(base_url, "/api/captcha")
+        assert cap_res["ok"] is True
+        cid = cap_res["captcha_id"]
+        svg = cap_res["captcha_svg"]
+        assert cid and "<svg" in svg
+
+        # 2. Login with bad CAPTCHA -> 400
+        try:
+            request_json(base_url, "/api/login", method="POST", payload={"password": "23feb120658a1cb2c5b0be2be826bbc9", "captcha_id": cid, "captcha_code": "XXXX"})
+            assert False, "Should fail with 400 on bad captcha"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+
+        # 3. Test captcha module verify_captcha direct
+        c_id, _ = generate_captcha()
+        from traeclaw.captcha import _CAPTCHA_STORE
+        code = _CAPTCHA_STORE[c_id][0]
+        assert verify_captcha(c_id, code) is True
+        # One time use check
+        assert verify_captcha(c_id, code) is False
     finally:
         httpd.shutdown()
 

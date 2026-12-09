@@ -1,177 +1,239 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-TW" data-bs-theme="light">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>登录 - claw</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>登入 - TraeClaw 管理後臺</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/styles.css" />
     <style>
       body {
         display: flex;
         align-items: center;
         justify-content: center;
-        background: radial-gradient(circle at top right, #e8f1f0, var(--bg));
-        height: 100vh;
+        min-height: 100vh;
+        background: linear-gradient(135deg, #eef2f7 0%, #e0e8f5 50%, #d8e2f0 100%);
         overflow: hidden;
       }
-      .login-container {
+      [data-bs-theme="dark"] body {
+        background: linear-gradient(135deg, #090a0f 0%, #12141c 50%, #181b26 100%);
+      }
+      .ambient-orb {
+        position: absolute;
+        border-radius: 50%;
+        filter: blur(80px);
+        pointer-events: none;
+        opacity: 0.6;
+        animation: floatOrb 12s infinite alternate ease-in-out;
+      }
+      .orb-1 {
+        width: 380px;
+        height: 380px;
+        background: #0071e3;
+        top: -80px;
+        right: -60px;
+      }
+      .orb-2 {
+        width: 320px;
+        height: 320px;
+        background: #af52de;
+        bottom: -60px;
+        left: -60px;
+      }
+      @keyframes floatOrb {
+        0% { transform: translate(0, 0) scale(1); }
+        100% { transform: translate(30px, 40px) scale(1.08); }
+      }
+      .login-glass-card {
+        position: relative;
+        z-index: 10;
         width: 100%;
-        max-width: 400px;
-        padding: 32px;
-        background: var(--panel);
-        border: 1px solid var(--line);
-        border-radius: 12px;
-        box-shadow: 0 8px 30px rgba(0, 0, 0, 0.05);
+        max-width: 410px;
+        padding: 38px 34px;
+        background: rgba(255, 255, 255, 0.72);
+        backdrop-filter: blur(30px) saturate(190%);
+        -webkit-backdrop-filter: blur(30px) saturate(190%);
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        border-radius: var(--apple-radius-xl);
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.08), 0 4px 12px rgba(0, 0, 0, 0.03);
+        animation: cardPop 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+      }
+      [data-bs-theme="dark"] .login-glass-card {
+        background: rgba(28, 28, 30, 0.75);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+      }
+      @keyframes cardPop {
+        from { opacity: 0; transform: scale(0.92) translateY(12px); }
+        to { opacity: 1; transform: scale(1) translateY(0); }
+      }
+      .captcha-container {
         display: flex;
-        flex-direction: column;
-        gap: 24px;
-        animation: fadeIn 0.5s ease-out;
-      }
-      @keyframes fadeIn {
-        from {
-          opacity: 0;
-          transform: translateY(20px);
-        }
-        to {
-          opacity: 1;
-          transform: translateY(0);
-        }
-      }
-      .login-header {
-        text-align: center;
-      }
-      .login-header h1 {
-        font-size: 24px;
-        font-weight: 700;
-        color: var(--text);
-        margin-bottom: 8px;
-      }
-      .login-header p {
-        font-size: 14px;
-        color: var(--muted);
-      }
-      .form-group {
-        display: flex;
-        flex-direction: column;
+        align-items: center;
         gap: 8px;
       }
-      .form-group label {
-        font-size: 13px;
-        font-weight: 600;
-        color: var(--text);
-      }
-      .form-group input {
-        height: 40px;
-        padding: 8px 12px;
-        border: 1px solid var(--line);
-        border-radius: 6px;
-        font-size: 14px;
-        background: #ffffff;
-        outline: none;
-        transition: all 0.2s ease;
-      }
-      .form-group input:focus {
-        border-color: var(--accent);
-        box-shadow: 0 0 0 3px rgba(37, 111, 108, 0.1);
-      }
-      .login-btn {
-        height: 40px;
-        background: var(--accent);
-        color: #ffffff;
-        border: none;
-        border-radius: 6px;
-        font-size: 14px;
-        font-weight: 600;
+      .captcha-img-box {
+        min-width: 120px;
+        height: 38px;
+        border-radius: var(--apple-radius-sm);
+        border: 1px solid var(--apple-border);
+        background: rgba(0, 0, 0, 0.03);
         cursor: pointer;
-        transition: all 0.2s ease;
         display: flex;
         align-items: center;
         justify-content: center;
+        overflow: hidden;
+        transition: border-color 0.15s ease;
       }
-      .login-btn:hover {
-        background: var(--accent-strong);
-      }
-      .login-btn:active {
-        transform: scale(0.98);
-      }
-      .error-msg {
-        color: var(--red);
-        background: #fdf3f2;
-        border: 1px solid #f9d7d5;
-        padding: 10px 12px;
-        border-radius: 6px;
-        font-size: 13px;
-        display: none;
-        animation: shake 0.3s ease-in-out;
-      }
-      @keyframes shake {
-        0%, 100% { transform: translateX(0); }
-        25% { transform: translateX(-4px); }
-        75% { transform: translateX(4px); }
+      .captcha-img-box:hover {
+        border-color: var(--apple-blue);
       }
     </style>
   </head>
   <body>
-    <div class="login-container">
-      <div class="login-header">
-        <h1>claw</h1>
-        <p>请输入管理密码以继续</p>
-      </div>
-      <form id="loginForm" class="form-group" style="gap: 16px;">
-        <div class="form-group">
-          <label for="password">密码</label>
-          <input type="password" id="password" placeholder="请输入密码" required autocomplete="current-password" autofocus />
+    <div class="ambient-orb orb-1"></div>
+    <div class="ambient-orb orb-2"></div>
+
+    <div class="login-glass-card">
+      <div style="text-align: center; margin-bottom: 26px;">
+        <div style="width: 52px; height: 52px; margin: 0 auto 12px;">
+          <img src="/logo.svg" alt="TraeClaw Logo" width="52" height="52" style="border-radius: 13px; display: block;" />
         </div>
-        <div class="error-msg" id="errorMsg"></div>
-        <button type="submit" class="login-btn" id="loginBtn">登录</button>
+        <h1 style="font-size: 22px; font-weight: 700; color: var(--apple-text); margin: 0 0 6px;">TraeClaw</h1>
+        <div style="font-size: 13px; color: var(--apple-text-secondary);">智能自動化與資料中臺</div>
+      </div>
+
+      <div id="errorAlert" style="display: none; padding: 10px 14px; border-radius: var(--apple-radius-sm); background: var(--apple-red-subtle); color: var(--apple-red); font-size: 12.5px; margin-bottom: 16px; border: 1px solid rgba(255, 59, 48, 0.2);">
+        <span id="errorMsg">帳號或密碼錯誤</span>
+      </div>
+
+      <form id="loginForm" style="display: flex; flex-direction: column; gap: 14px;">
+        <div>
+          <label style="display: block; font-size: 12.5px; font-weight: 600; color: var(--apple-text); margin-bottom: 6px;">管理員帳號</label>
+          <input type="text" id="username" placeholder="請輸入帳號" required autocomplete="username" autofocus />
+        </div>
+
+        <div>
+          <label style="display: block; font-size: 12.5px; font-weight: 600; color: var(--apple-text); margin-bottom: 6px;">登入密碼</label>
+          <div style="position: relative;">
+            <input type="password" id="password" placeholder="請輸入密碼" required autocomplete="current-password" style="padding-right: 36px;" />
+            <button type="button" id="togglePasswordBtn" style="position: absolute; right: 8px; top: 50%; transform: translateY(-50%); background: none; border: none; cursor: pointer; color: var(--apple-text-secondary); font-size: 16px; padding: 4px;">
+              <i class="ti ti-eye" id="togglePasswordIcon"></i>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <label style="display: block; font-size: 12.5px; font-weight: 600; color: var(--apple-text); margin-bottom: 6px;">安全驗證碼</label>
+          <div class="captcha-container">
+            <input type="text" id="captcha" placeholder="右側計算結果" required autocomplete="off" maxlength="6" style="flex: 1;" />
+            <div id="captchaBox" class="captcha-img-box" title="點擊刷新驗證碼">
+              <span style="font-size: 12px; color: var(--apple-text-muted);">載入中...</span>
+            </div>
+          </div>
+        </div>
+
+        <button type="submit" id="loginBtn" class="button primary" style="width: 100%; padding: 10px; font-size: 14px; font-weight: 600; margin-top: 8px;">
+          <i class="ti ti-login"></i> 登入系統
+        </button>
       </form>
+
+      <div style="text-align: center; margin-top: 24px; font-size: 12px; color: var(--apple-text-muted);">
+        TraeClaw macOS Studio · <span id="yearSpan">2026</span>
+      </div>
     </div>
 
     <script>
+      document.getElementById("yearSpan").textContent = new Date().getFullYear();
+
       const loginForm = document.getElementById("loginForm");
+      const usernameInput = document.getElementById("username");
       const passwordInput = document.getElementById("password");
+      const captchaInput = document.getElementById("captcha");
+      const captchaBox = document.getElementById("captchaBox");
+      const errorAlert = document.getElementById("errorAlert");
       const errorMsg = document.getElementById("errorMsg");
       const loginBtn = document.getElementById("loginBtn");
+      const togglePasswordBtn = document.getElementById("togglePasswordBtn");
+      const togglePasswordIcon = document.getElementById("togglePasswordIcon");
+
+      let currentCaptchaId = "";
+
+      togglePasswordBtn.addEventListener("click", () => {
+        if (passwordInput.type === "password") {
+          passwordInput.type = "text";
+          togglePasswordIcon.className = "ti ti-eye-off";
+        } else {
+          passwordInput.type = "password";
+          togglePasswordIcon.className = "ti ti-eye";
+        }
+      });
+
+      async function loadCaptcha() {
+        try {
+          const res = await fetch("/api/captcha");
+          if (!res.ok) throw new Error("獲取驗證碼失敗");
+          const data = await res.json();
+          currentCaptchaId = data.captcha_id;
+          captchaBox.innerHTML = data.captcha_svg;
+        } catch (e) {
+          captchaBox.innerHTML = '<span style="font-size: 11px; color: var(--apple-red);">點擊重試</span>';
+        }
+      }
+
+      captchaBox.addEventListener("click", loadCaptcha);
+      loadCaptcha();
 
       loginForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        const username = usernameInput.value.trim();
         const password = passwordInput.value;
-        
-        // Disable button and show loading state
+        const captcha_code = captchaInput.value.trim();
+
+        if (!username || !password || !captcha_code) {
+          showError("請填寫完整的帳號、密碼及驗證碼");
+          return;
+        }
+
         loginBtn.disabled = true;
-        loginBtn.textContent = "正在登录...";
-        errorMsg.style.display = "none";
-        
+        loginBtn.innerHTML = '<i class="ti ti-loader"></i> 登入中...';
+        errorAlert.style.display = "none";
+
         try {
           const response = await fetch("/api/login", {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify({ password })
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              username,
+              password,
+              captcha_id: currentCaptchaId,
+              captcha_code
+            })
           });
-          
+
           const payload = await response.json();
-          if (response.ok) {
-            // Store token in localStorage for explicit header passing
-            localStorage.setItem("token", payload.token || "");
-            // Redirect to home page
+          if (response.ok && (payload.ok || payload.token || payload.success)) {
+            if (payload.token) {
+              localStorage.setItem("traeclaw_token", payload.token);
+            }
             window.location.href = "/";
           } else {
-            throw new Error(payload.error || "登录失败，请重试");
+            throw new Error(payload.error || "帳號或密碼錯誤，請重試");
           }
         } catch (err) {
-          errorMsg.textContent = err.message;
-          errorMsg.style.display = "block";
-          // Trigger shake animation
-          errorMsg.style.animation = 'none';
-          errorMsg.offsetHeight; // trigger reflow
-          errorMsg.style.animation = null;
+          showError(err.message);
+          captchaInput.value = "";
+          loadCaptcha();
         } finally {
           loginBtn.disabled = false;
-          loginBtn.textContent = "登录";
+          loginBtn.innerHTML = '<i class="ti ti-login"></i> 登入系統';
         }
       });
+
+      function showError(msg) {
+        errorMsg.textContent = msg;
+        errorAlert.style.display = "block";
+      }
     </script>
   </body>
 </html>

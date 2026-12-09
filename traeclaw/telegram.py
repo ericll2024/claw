@@ -12,11 +12,9 @@ from urllib.parse import urlencode
 
 from .db import AppDatabase, mask_secret, utc_now
 
-# Create unverified SSL context to handle proxies/VPNs re-signing certs on Windows
-try:
-    _ssl_context = ssl._create_unverified_context()
-except AttributeError:
-    _ssl_context = None
+# Keep certificate verification enabled. If a corporate proxy re-signs TLS,
+# install its CA in the OS trust store instead of weakening Bot Token traffic.
+_ssl_context = ssl.create_default_context()
 
 
 def post_json(url: str, payload: dict[str, Any], timeout: int = 20) -> dict[str, Any]:
@@ -131,7 +129,11 @@ class TelegramUpdateListener:
         return {
             "enabled": self.db.get_setting("telegram.listener_enabled", "0") == "1",
             "running": self.is_running(),
-            "configured": bool(token),
+            "configured": bool(token and self.db.get_setting("telegram.chat_id", "")),
+            "token_configured": bool(token),
+            "status": "running" if self.is_running() else "stopped",
+            "runtime": "local-thread",
+            "bot_token_configured": bool(token),
             "bot_username": self.db.get_setting("telegram.bot_username", ""),
             "last_poll_at": self.db.get_setting("telegram.listener_last_poll_at", ""),
             "last_error": self.db.get_setting("telegram.listener_last_error", ""),

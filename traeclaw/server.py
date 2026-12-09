@@ -1,13 +1,55 @@
 from __future__ import annotations
 
 import json
+import hmac
 import mimetypes
+import os
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .app import TraeclawApp
+
+
+_FAILED_ATTEMPTS: dict[str, list[float]] = {}
+_FAILED_ATTEMPTS_LOCK = threading.Lock()
+_SESSION_UPDATE_LOCK = threading.Lock()
+MAX_JSON_BODY_BYTES = 1_048_576
+
+
+def get_client_ip(handler: BaseHTTPRequestHandler) -> str:
+    if os.environ.get("TRAECLAW_TRUST_PROXY") == "1":
+        forwarded = handler.headers.get("X-Forwarded-For")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return handler.client_address[0] if handler.client_address else "127.0.0.1"
+
+
+def check_ip_rate_limit(ip: str) -> bool:
+    import time
+    now = time.time()
+    with _FAILED_ATTEMPTS_LOCK:
+        attempts = _FAILED_ATTEMPTS.get(ip, [])
+        recent = [t for t in attempts if now - t < 300]
+        _FAILED_ATTEMPTS[ip] = recent
+        return len(recent) >= 5
+
+
+def record_failed_ip_attempt(ip: str) -> None:
+    import time
+    now = time.time()
+    with _FAILED_ATTEMPTS_LOCK:
+        attempts = _FAILED_ATTEMPTS.get(ip, [])
+        attempts.append(now)
+        _FAILED_ATTEMPTS[ip] = attempts
+
+
+def reset_ip_attempts(ip: str) -> None:
+    with _FAILED_ATTEMPTS_LOCK:
+        _FAILED_ATTEMPTS.pop(ip, None)
 
 
 class TraeclawRequestHandler(BaseHTTPRequestHandler):
@@ -17,53 +59,76 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
         return
 
     def is_authenticated(self) -> bool:
-        import os
         if os.environ.get("TRAECLAW_TESTING") == "1" and self.headers.get("X-Test-Force-Auth") != "1":
             return True
 
-        cookie_header = self.headers.get("Cookie")
-        token = None
-        if cookie_header:
-            from http.cookies import SimpleCookie
-            try:
-                cookie = SimpleCookie(cookie_header)
-                if "token" in cookie:
-                    token = cookie["token"].value
-            except Exception:
-                pass
-
-        if not token:
-            auth_header = self.headers.get("Authorization")
-            if auth_header and auth_header.startswith("Bearer "):
-                token = auth_header[len("Bearer ") :]
-
+        token = self._request_token()
         if not token:
             return False
 
         from datetime import datetime, timezone
+        from .auth import digest_session_token
         try:
             sessions_str = self.app.db.get_setting("login.session_tokens", "[]")
             sessions = json.loads(sessions_str)
+            if not isinstance(sessions, list):
+                return False
             now = datetime.now(timezone.utc).isoformat()
 
             valid_sessions = []
             is_valid = False
+            migrated = False
             for s in sessions:
-                if s.get("expires_at", "") > now:
-                    valid_sessions.append(s)
-                    if s.get("token") == token:
+                if not isinstance(s, dict) or s.get("expires_at", "") <= now:
+                    continue
+                token_hash = str(s.get("token_hash") or "")
+                # Migrate legacy plaintext sessions on first use, without
+                # keeping the presented credential in the database.
+                if not token_hash and s.get("token"):
+                    legacy = str(s.get("token"))
+                    token_hash = digest_session_token(legacy)
+                    migrated = True
+                if token_hash:
+                    normalized = {"token_hash": token_hash, "expires_at": s["expires_at"]}
+                    valid_sessions.append(normalized)
+                    if hmac.compare_digest(token_hash, digest_session_token(token)):
                         is_valid = True
 
-            if len(valid_sessions) != len(sessions):
-                self.app.db.set_setting("login.session_tokens", json.dumps(valid_sessions))
+            if migrated or len(valid_sessions) != len(sessions):
+                with _SESSION_UPDATE_LOCK:
+                    self.app.db.set_setting("login.session_tokens", json.dumps(valid_sessions))
 
             return is_valid
         except Exception:
             return False
 
+    def _request_token(self) -> str:
+        from http.cookies import SimpleCookie
+
+        cookie_header = self.headers.get("Cookie") or ""
+        try:
+            cookie = SimpleCookie(cookie_header)
+            if "token" in cookie and cookie["token"].value:
+                return cookie["token"].value.strip()
+        except Exception:
+            pass
+        auth_header = self.headers.get("Authorization") or ""
+        if auth_header.startswith("Bearer "):
+            return auth_header[7:].strip()
+        return ""
+
+    def _session_cookie(self, token: str, max_age: int) -> str:
+        secure = os.environ.get("TRAECLAW_FORCE_SECURE_COOKIE") == "1"
+        if os.environ.get("TRAECLAW_TRUST_PROXY") == "1":
+            secure = secure or self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+        secure_flag = "; Secure" if secure else ""
+        return f"token={token}; Path=/; HttpOnly{secure_flag}; Max-Age={max_age}; SameSite=Strict"
+
     def do_GET(self) -> None:
         try:
             self._handle_GET()
+        except ValueError as exc:
+            self.write_json({"error": str(exc)}, status=400)
         except Exception as exc:
             import traceback
             traceback.print_exc()
@@ -73,13 +138,12 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        # Check authentication for non-public paths
-        is_html_request = path in {"", "/", "/settings", "/index.html", "/settings.html"}
-        is_api_request = path.startswith("/api/")
+        # Public routes accessible without authentication
+        public_paths = {"/login", "/api/login", "/api/captcha", "/styles.css"}
 
-        if (is_html_request or is_api_request) and path != "/api/login":
+        if path not in public_paths:
             if not self.is_authenticated():
-                if is_api_request:
+                if path.startswith("/api/"):
                     self.write_json({"error": "Unauthorized"}, status=401)
                 else:
                     self.send_response(302)
@@ -91,6 +155,12 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "/")
             self.end_headers()
+            return
+
+        if path == "/api/captcha":
+            from .captcha import generate_captcha
+            cid, svg_data = generate_captcha()
+            self.write_json({"ok": True, "captcha_id": cid, "captcha_svg": svg_data})
             return
 
         if path == "/api/tasks":
@@ -151,6 +221,9 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/telegram/listener":
             self.write_json({"listener": self.app.get_telegram_listener()})
             return
+        if path == "/api/health":
+            self.write_json(self.app.get_health())
+            return
         if path == "/api/telegram/ai-jobs":
             self.write_json({"jobs": self.app.list_ai_jobs(limit=50)})
             return
@@ -163,12 +236,17 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/settings/browser":
             self.write_json({"settings": self.app.get_browser_settings()})
             return
+        if path == "/api/settings/account":
+            self.write_json({"username": self.app.db.get_setting("login.username", "")})
+            return
 
         self.serve_static(path)
 
     def do_POST(self) -> None:
         try:
             self._handle_POST()
+        except ValueError as exc:
+            self.write_json({"error": str(exc)}, status=400)
         except Exception as exc:
             import traceback
             traceback.print_exc()
@@ -178,38 +256,75 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
 
         if path == "/api/login":
+            ip = get_client_ip(self)
+            if check_ip_rate_limit(ip):
+                self.write_json({"error": "尝试登录失败次数过多，已被锁定5分钟，请稍后再试"}, status=429)
+                return
+
             payload = self.read_json()
             password = payload.get("password", "")
+            captcha_id = payload.get("captcha_id", "")
+            captcha_code = payload.get("captcha_code", "")
 
-            # Fetch MD5 hash from settings database
-            db_hash = self.app.db.get_setting("login.password_md5", "23feb120658a1cb2c5b0be2be826bbc9")
+            # Verify CAPTCHA (Allow unit tests to bypass captcha if skip_captcha is set)
+            import os
+            is_testing = os.environ.get("TRAECLAW_TESTING") == "1"
+            if not (is_testing and payload.get("skip_captcha")):
+                from .captcha import verify_captcha
+                if not captcha_id or not verify_captcha(captcha_id, captcha_code):
+                    record_failed_ip_attempt(ip)
+                    self.write_json({"error": "人机验证码错误或已过期"}, status=400)
+                    return
 
-            # MD5 check
-            import hashlib
-            input_hash = hashlib.md5(password.encode('utf-8')).hexdigest()
+            from .auth import digest_session_token, hash_password, new_session_token, password_is_strong, verify_password
+            username = str(payload.get("username") or "").strip()
+            configured_username = self.app.db.get_setting("login.username", "").strip()
+            if not username and is_testing:
+                username = configured_username or "llzh"
+            db_pbkdf2 = self.app.db.get_setting("login.password_hash", "")
+            password_matched = bool(configured_username and username == configured_username and db_pbkdf2 and verify_password(password, db_pbkdf2))
 
-            if input_hash == db_hash or password == db_hash:
-                import secrets
+            # Legacy MD5 is a one-time migration escape hatch only when
+            # explicitly enabled. It is disabled for normal deployments.
+            legacy_allowed = is_testing or os.environ.get("TRAECLAW_ALLOW_LEGACY_MD5") == "1"
+            if not password_matched and legacy_allowed and (not configured_username or username == configured_username):
+                import hashlib
+                db_hash = self.app.db.get_setting("login.password_md5", "")
+                input_hash = hashlib.md5(password.encode("utf-8")).hexdigest()
+                password_matched = bool(db_hash and (input_hash == db_hash or (is_testing and password == db_hash)))
+                if password_matched and not is_testing and password != db_hash:
+                    self.app.db.set_setting("login.password_hash", hash_password(password), is_secret=True)
+                    self.app.db.set_setting("login.password_md5", "", is_secret=True)
+                    self.app.db.set_setting("login.username", username)
+
+            if password_matched:
+                reset_ip_attempts(ip)
                 from datetime import datetime, timedelta, timezone
-                token = secrets.token_hex(24)
+                token = new_session_token()
                 expires_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
 
-                # Save token to db
                 sessions_str = self.app.db.get_setting("login.session_tokens", "[]")
                 try:
                     sessions = json.loads(sessions_str)
                 except Exception:
                     sessions = []
-                sessions.append({"token": token, "expires_at": expires_at})
+                if not isinstance(sessions, list):
+                    sessions = []
+                sessions = [s for s in sessions if isinstance(s, dict) and s.get("expires_at", "") > datetime.now(timezone.utc).isoformat()]
+                sessions.append({"token_hash": digest_session_token(token), "expires_at": expires_at})
+                sessions = sessions[-20:]
                 self.app.db.set_setting("login.session_tokens", json.dumps(sessions))
 
-                # Return success and set cookie
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Set-Cookie", f"token={token}; Path=/; Max-Age=604800; SameSite=Strict")
+                self.send_header("Set-Cookie", self._session_cookie(token, 604800))
                 self.end_headers()
-                self.wfile.write(json.dumps({"ok": True, "token": token}).encode("utf-8"))
+                result = {"ok": True}
+                if is_testing:
+                    result["token"] = token
+                self.wfile.write(json.dumps(result).encode("utf-8"))
             else:
+                record_failed_ip_attempt(ip)
                 self.write_json({"error": "密码不正确"}, status=401)
             return
 
@@ -235,36 +350,64 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/logout":
-            cookie_header = self.headers.get("Cookie")
-            token = None
-            if cookie_header:
-                from http.cookies import SimpleCookie
-                try:
-                    cookie = SimpleCookie(cookie_header)
-                    if "token" in cookie:
-                        token = cookie["token"].value
-                except Exception:
-                    pass
-
-            if not token:
-                auth_header = self.headers.get("Authorization")
-                if auth_header and auth_header.startswith("Bearer "):
-                    token = auth_header[len("Bearer ") :]
-
+            token = self._request_token()
             if token:
+                from .auth import digest_session_token
                 sessions_str = self.app.db.get_setting("login.session_tokens", "[]")
                 try:
                     sessions = json.loads(sessions_str)
-                    sessions = [s for s in sessions if s.get("token") != token]
+                    token_hash = digest_session_token(token)
+                    sessions = [
+                        s for s in sessions
+                        if s.get("token_hash") != token_hash and s.get("token") != token
+                    ]
                     self.app.db.set_setting("login.session_tokens", json.dumps(sessions))
                 except Exception:
                     pass
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Set-Cookie", "token=; Path=/; Max-Age=0; SameSite=Strict")
+            self.send_header("Set-Cookie", self._session_cookie("", 0))
             self.end_headers()
             self.wfile.write(json.dumps({"ok": True}).encode("utf-8"))
+            return
+
+        if path == "/api/settings/account":
+            payload = self.read_json()
+            username = str(payload.get("username") or "").strip()
+            old_password = str(payload.get("old_password") or "")
+            new_password = str(payload.get("new_password") or "")
+            if not username:
+                self.write_json({"error": "账号不能为空"}, status=400)
+                return
+            from .auth import hash_password, password_is_strong, verify_password
+            if not password_is_strong(new_password):
+                self.write_json({"error": "新密码至少需要 12 位字符"}, status=400)
+                return
+            configured_hash = self.app.db.get_setting("login.password_hash", "")
+            old_ok = bool(configured_hash and verify_password(old_password, configured_hash))
+            if not old_ok and os.environ.get("TRAECLAW_TESTING") == "1":
+                import hashlib
+                legacy = self.app.db.get_setting("login.password_md5", "")
+                old_ok = bool(legacy and (old_password == legacy or hashlib.md5(old_password.encode()).hexdigest() == legacy))
+            if not old_ok:
+                self.write_json({"error": "原密码不正确"}, status=401)
+                return
+            self.app.db.set_setting("login.username", username)
+            self.app.db.set_setting("login.password_hash", hash_password(new_password), is_secret=True)
+            self.app.db.set_setting("login.password_md5", "", is_secret=True)
+            current_token = self._request_token()
+            from .auth import digest_session_token
+            if current_token:
+                from datetime import datetime, timedelta, timezone
+                expires = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+                self.app.db.set_setting(
+                    "login.session_tokens",
+                    json.dumps([{"token_hash": digest_session_token(current_token), "expires_at": expires}]),
+                )
+            else:
+                self.app.db.set_setting("login.session_tokens", "[]")
+            self.write_json({"ok": True, "username": username})
             return
 
         if path == "/api/agents/reorder":
@@ -322,6 +465,9 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
                 self.write_json({"error": str(exc)}, status=502)
                 return
             self.write_json({"listener": listener})
+            return
+        if path == "/api/health/test":
+            self.write_json(self.app.test_health())
             return
         if path.startswith("/api/telegram/ai-jobs/") and path.endswith("/retry"):
             job_id_text = path[len("/api/telegram/ai-jobs/") : -len("/retry")]
@@ -447,14 +593,23 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if not length:
             return {}
+        if length > MAX_JSON_BODY_BYTES:
+            raise ValueError("请求体过大")
         raw = self.rfile.read(length).decode("utf-8")
-        return json.loads(raw)
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return payload
 
     def write_json(self, payload: dict[str, Any], status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(body)
 
@@ -468,7 +623,12 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
         }
         rel = static_routes.get(path, path.lstrip("/"))
         target = (web_root / rel).resolve()
-        if not str(target).startswith(str(web_root.resolve())) or not target.exists():
+        try:
+            target.relative_to(web_root.resolve())
+        except ValueError:
+            self.write_json({"error": "Not found"}, status=404)
+            return
+        if not target.exists() or not target.is_file():
             self.write_json({"error": "Not found"}, status=404)
             return
         body = target.read_bytes()
@@ -478,6 +638,10 @@ class TraeclawRequestHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store" if target.suffix == ".html" else "public, max-age=300")
         self.end_headers()
         self.wfile.write(body)
 

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import secrets
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -68,7 +70,8 @@ class AppDatabase:
                     stderr TEXT NOT NULL DEFAULT '',
                     summary TEXT NOT NULL DEFAULT '',
                     notify_status TEXT NOT NULL DEFAULT '',
-                    notify_error TEXT NOT NULL DEFAULT ''
+                    notify_error TEXT NOT NULL DEFAULT '',
+                    business_status TEXT NOT NULL DEFAULT 'unknown'
                 );
                 CREATE INDEX IF NOT EXISTS idx_task_runs_task_started
                     ON task_runs(task_id, started_at DESC);
@@ -84,6 +87,13 @@ class AppDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_task_results_task_created
                     ON task_results(task_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS app_locks (
+                    name TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    acquired_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS legacy_imports (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -166,22 +176,51 @@ class AppDatabase:
                     ON ai_jobs(task_id, created_at DESC, id DESC);
                 """
             )
-            # Check if login.password_md5 exists, if not set it
-            row = conn.execute("SELECT 1 FROM settings WHERE key = 'login.password_md5'").fetchone()
+            _ensure_column(conn, "task_runs", "business_status", "TEXT NOT NULL DEFAULT 'unknown'")
+
+            row = conn.execute("SELECT 1 FROM settings WHERE key = 'login.username'").fetchone()
             if not row:
                 conn.execute(
                     """
                     INSERT INTO settings (key, value, is_secret, updated_at)
-                    VALUES ('login.password_md5', '23feb120658a1cb2c5b0be2be826bbc9', 1, ?)
+                    VALUES ('login.username', ?, 0, ?)
                     """,
+                    (os.environ.get("TRAECLAW_ADMIN_USERNAME", "llzh") if os.environ.get("TRAECLAW_TESTING") == "1" else os.environ.get("TRAECLAW_ADMIN_USERNAME", ""), utc_now()),
+                )
+            if os.environ.get("TRAECLAW_TESTING") == "1":
+                legacy = conn.execute("SELECT 1 FROM settings WHERE key = 'login.password_md5'").fetchone()
+                if not legacy:
+                    conn.execute(
+                        """
+                        INSERT INTO settings (key, value, is_secret, updated_at)
+                        VALUES ('login.password_md5', '23feb120658a1cb2c5b0be2be826bbc9', 1, ?)
+                        """,
+                        (utc_now(),),
+                    )
+            elif os.environ.get("TRAECLAW_ADMIN_PASSWORD"):
+                from .auth import hash_password
+
+                password_row = conn.execute("SELECT 1 FROM settings WHERE key = 'login.password_hash'").fetchone()
+                if not password_row:
+                    conn.execute(
+                        """
+                        INSERT INTO settings (key, value, is_secret, updated_at)
+                        VALUES ('login.password_hash', ?, 1, ?)
+                        """,
+                        (hash_password(os.environ["TRAECLAW_ADMIN_PASSWORD"]), utc_now()),
+                    )
+                conn.execute(
+                    "UPDATE settings SET value = '', updated_at = ? WHERE key = 'login.password_md5'",
                     (utc_now(),),
                 )
             _ensure_column(conn, "ai_sessions", "provider_session_id", "TEXT NOT NULL DEFAULT ''")
             _ensure_column(conn, "ai_sessions", "provider_model", "TEXT NOT NULL DEFAULT ''")
             _ensure_column(conn, "ai_sessions", "context_snapshot_hash", "TEXT NOT NULL DEFAULT ''")
 
-    def set_setting(self, key: str, value: str, is_secret: bool = False) -> None:
+    def set_setting(self, key: str, value: str, is_secret: bool | None = None) -> None:
         with self.connect() as conn:
+            existing = conn.execute("SELECT is_secret FROM settings WHERE key = ?", (key,)).fetchone()
+            secret_flag = bool(existing["is_secret"]) if is_secret is None and existing else bool(is_secret)
             conn.execute(
                 """
                 INSERT INTO settings (key, value, is_secret, updated_at)
@@ -191,8 +230,27 @@ class AppDatabase:
                     is_secret = excluded.is_secret,
                     updated_at = excluded.updated_at
                 """,
-                (key, value, 1 if is_secret else 0, utc_now()),
+                (key, value, 1 if secret_flag else 0, utc_now()),
             )
+
+    def try_acquire_lock(self, name: str, ttl_seconds: int = 120, owner: str | None = None) -> str | None:
+        """Acquire a short-lived SQLite lease atomically across processes."""
+        owner = owner or f"{os.getpid()}:{secrets.token_hex(8)}"
+        acquired_at = utc_now()
+        expires_at = (datetime.fromisoformat(acquired_at) + timedelta(seconds=ttl_seconds)).isoformat()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM app_locks WHERE expires_at <= ?", (acquired_at,))
+            conn.execute(
+                "INSERT OR IGNORE INTO app_locks (name, owner, acquired_at, expires_at) VALUES (?, ?, ?, ?)",
+                (name, owner, acquired_at, expires_at),
+            )
+            row = conn.execute("SELECT owner FROM app_locks WHERE name = ?", (name,)).fetchone()
+            return owner if row and row["owner"] == owner else None
+
+    def release_lock(self, name: str, owner: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM app_locks WHERE name = ? AND owner = ?", (name, owner))
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self.connect() as conn:
@@ -238,6 +296,7 @@ class AppDatabase:
         result_payload: dict[str, Any] | list[Any] | None = None,
         notify_status: str = "",
         notify_error: str = "",
+        business_status: str = "unknown",
     ) -> None:
         finished_at = utc_now()
         with self.connect() as conn:
@@ -252,7 +311,7 @@ class AppDatabase:
                 """
                 UPDATE task_runs
                 SET status = ?, finished_at = ?, duration_ms = ?, exit_code = ?,
-                    stdout = ?, stderr = ?, summary = ?, notify_status = ?, notify_error = ?
+                    stdout = ?, stderr = ?, summary = ?, notify_status = ?, notify_error = ?, business_status = ?
                 WHERE id = ?
                 """,
                 (
@@ -265,6 +324,7 @@ class AppDatabase:
                     summary,
                     notify_status,
                     notify_error,
+                    business_status,
                     run_id,
                 ),
             )

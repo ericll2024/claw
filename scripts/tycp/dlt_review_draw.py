@@ -79,6 +79,29 @@ def prize_rank(level):
     return order.get(level, 99)
 
 
+def format_amount(value):
+    try:
+        number = float(value or 0)
+        return str(int(number)) if number.is_integer() else str(number)
+    except (TypeError, ValueError):
+        return str(value or 0)
+
+
+def format_group_summary(ticket_type, stats):
+    label_map = {
+        'key': ' 8+2:  ',
+        'reference': '10+2: ',
+        'budget_1000': '11+2: ',
+    }
+    front = ','.join(sorted(stats['front_numbers'], key=lambda item: int(item)))
+    back = ','.join(sorted(stats['back_numbers'], key=lambda item: int(item)))
+    label = label_map.get(ticket_type, f'{ticket_type}: ')
+    return (
+        f"{label}前区 {front}，后区 {back}，成本 {format_amount(stats['cost'])} 元\n"
+        f"中獎金額：{format_amount(stats['fixed_total'])}元"
+    )
+
+
 def fetch_draw(conn, draw_num):
     has_history = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='dlt_history'").fetchone()
     if has_history:
@@ -108,13 +131,7 @@ def build_report(draw_num, win_front, win_back, top_level, fixed_total, floating
         summary = '、'.join(f'{level}{count}注' for level, count in sorted(level_counter.items(), key=lambda x: prize_rank(x[0])))
         lines.append(f'奖级分布：{summary}')
     for s in group_summaries:
-        lines.append(s)
-    if comparison_text:
-        if ticket_count <= 20:
-            lines.append(f'明细：{comparison_text}')
-        else:
-            excerpt = '；'.join(comparison_text.split('；')[:8])
-            lines.append(f'明细摘录：{excerpt}；共{ticket_count}注')
+        lines.append(f'\n{s}')
     return '\n'.join(lines)
 
 
@@ -151,9 +168,9 @@ def main():
     ref_summary = None
     comparisons = []
     label_map = {
-        'key': '主推(100元档)',
-        'reference': '参考(500元档)',
-        'budget_1000': '1000元档',
+        'key': ' 8+2:  ',
+        'reference': '10+2: ',
+        'budget_1000': '11+2: ',
     }
     group_stats = {}
 
@@ -181,10 +198,16 @@ def main():
                 'label': label_map.get(ticket_type, ticket_type),
                 'count': 0,
                 'fixed_total': 0,
+                'cost': 0,
                 'best_level': '未中奖',
-                'floating_hits': []
+                'floating_hits': [],
+                'front_numbers': set(),
+                'back_numbers': set(),
             }
         group_stats[ticket_type]['count'] += 1
+        group_stats[ticket_type]['cost'] += float(t['cost'] or 0)
+        group_stats[ticket_type]['front_numbers'].update(front)
+        group_stats[ticket_type]['back_numbers'].update(back)
         if amount is not None:
             group_stats[ticket_type]['fixed_total'] += amount
         if prize_rank(level) < prize_rank(group_stats[ticket_type]['best_level']):
@@ -205,8 +228,7 @@ def main():
         stats = group_stats[ticket_type]
         if stats['count'] == 0:
             continue
-        floating_desc = f"，浮动奖{len(stats['floating_hits'])}注" if stats['floating_hits'] else ''
-        summary = f"{stats['label']}：{stats['count']}注，最佳{stats['best_level']}，固定奖金{stats['fixed_total']}元{floating_desc}"
+        summary = format_group_summary(ticket_type, stats)
         group_summaries.append(summary)
         if ticket_type == 'key':
             main_summary = summary

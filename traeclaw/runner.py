@@ -111,6 +111,7 @@ class TaskRunner:
 
         summary = summarize_output(stdout, stderr, status)
         result_payload = parse_result_payload(stdout, stderr, status)
+        business_status = derive_business_status(status, result_payload)
         notify_status = ""
         notify_error = ""
         if trigger_type == "schedule" or (trigger_type == "manual" and send_to_telegram):
@@ -128,8 +129,7 @@ class TaskRunner:
                     and result_payload.get("status") == "alert"
                 )
             elif task.id == "mfood.token_check":
-                failures = int(self.db.get_setting("mfood.login.consecutive_failures", "0"))
-                should_notify = (failures >= 3)
+                should_notify = bool(result_payload.get("notify")) or trigger_type == "manual"
             elif trigger_type == "schedule" and only_alert:
                 should_notify = check_run_has_alert(status, summary, result_payload)
 
@@ -147,11 +147,13 @@ class TaskRunner:
             result_payload=result_payload,
             notify_status=notify_status,
             notify_error=notify_error,
+            business_status=business_status,
         )
         return {
             "run_id": run_id,
             "task_id": task.id,
             "status": status,
+            "business_status": business_status,
             "exit_code": exit_code,
             "summary": summary,
             "notify_status": notify_status,
@@ -258,6 +260,21 @@ def parse_result_payload(stdout: str, stderr: str, status: str) -> dict[str, Any
     if parsed is not None:
         return {"value": parsed}
     return {"status": status, "stdout": stdout[-4000:], "stderr": stderr[-4000:]}
+
+
+def derive_business_status(execution_status: str, payload: dict[str, Any]) -> str:
+    """Keep transport/process success separate from domain outcome."""
+    explicit = str(payload.get("business_status") or "").strip().lower()
+    if explicit in {"normal", "alert", "partial", "unknown"}:
+        return explicit
+    payload_status = str(payload.get("status") or "").strip().lower()
+    if payload_status in {"alert", "invalid", "relogin_failed", "token_missing", "relogin_no_token"}:
+        return "alert"
+    if execution_status != "success":
+        return "unknown"
+    if _payload_has_alert(payload):
+        return "alert"
+    return "normal"
 
 
 def _parse_json(stdout: str) -> Any:

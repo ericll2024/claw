@@ -10,10 +10,10 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
+from pathlib import Path
+
 TZ = ZoneInfo("Asia/Shanghai")
-WORKSPACE = "/home/eric/Documents/workspace"
-# MFOOD_API_DIR, MFOOD_LOGIN_DIR, and MFOOD_SHENCE_DIR are removed as we use traeclaw packages directly
-STATE_DIR = f"{WORKSPACE}/state/scjk"
+STATE_DIR = str(Path.home() / ".traeclaw" / "state" / "scjk")
 DB_PATH = f"{STATE_DIR}/shence_monitor.db"
 def load_thresholds() -> tuple[int, int]:
     import json

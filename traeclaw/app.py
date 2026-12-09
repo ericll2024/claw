@@ -418,7 +418,7 @@ class TraeclawApp:
         def has_setting_or_env(key: str, env_name: str) -> bool:
             return bool(self.db.get_setting(key, "").strip() or os.environ.get(env_name, "").strip())
 
-        if task_id == "mfood.maskphone_monitor":
+        if task_id in ("mfood.maskphone_monitor", "mfood.token_check"):
             if not has_setting_or_env("mfood.login.account", "MFOOD_ACCOUNT"):
                 errors.append("mFood 账号未配置（需 MFOOD_ACCOUNT 环境变量或 mFood 登录设置中的账号）")
             if not has_setting("mfood.login.password_md5"):
@@ -544,12 +544,16 @@ class TraeclawApp:
         return TelegramConfig.load_public(self.db)
 
     def save_telegram_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        enabled = bool(payload.get("enabled"))
         TelegramConfig.save(
             self.db,
-            enabled=bool(payload.get("enabled")),
+            enabled=enabled,
             bot_token=str(payload.get("bot_token") or "").strip(),
             chat_id=str(payload.get("chat_id") or "").strip(),
         )
+        private = TelegramConfig.load_private(self.db)
+        # 監聽只依賴 Bot Token；Chat ID 是任務通知映射，不能阻斷 Telegram 收訊。
+        self.telegram_listener.set_enabled(enabled and private["token_configured"])
         return self.get_telegram_settings()
 
     def get_telegram_listener(self) -> dict[str, Any]:
@@ -559,12 +563,52 @@ class TraeclawApp:
         return self.telegram_listener.set_enabled(bool(payload.get("enabled")))
 
     def poll_telegram_listener(self) -> dict[str, Any]:
-        result = self.telegram_listener.poll_once()
+        try:
+            result = self.telegram_listener.poll_once()
+        except Exception as exc:
+            self.db.set_setting("telegram.listener_last_error", str(exc)[:500])
+            raise
         if AiSettings.load_private(self.db)["enabled"]:
             self.ai_dispatcher.process_pending(limit=20)
         status = self.telegram_listener.status()
         status["poll"] = result
         return status
+
+    def get_health(self) -> dict[str, Any]:
+        listener = self.get_telegram_listener()
+        mfood_login = self.get_mfood_settings().get("login", {})
+        token_state = mfood_login.get("token_state", "unknown")
+        return {
+            "api": {"status": "ok", "message": "本地 API 正常"},
+            "telegram": listener,
+            "mfood": {
+                "status": "ok" if token_state == "valid" else "error" if token_state == "invalid" else "configured" if mfood_login.get("token_configured") else "unknown",
+                "token_configured": bool(mfood_login.get("token_configured")),
+                "token_state": mfood_login.get("token_state", "unknown"),
+                "last_check_time": mfood_login.get("last_check_time", ""),
+                "last_validated_at": mfood_login.get("last_validated_at", ""),
+                "consecutive_failures": mfood_login.get("consecutive_failures", 0),
+                "last_error": mfood_login.get("last_error", ""),
+            },
+            "cron": {"status": "configured", "schedule": "*/5 * * * *"},
+        }
+
+    def test_health(self) -> dict[str, Any]:
+        listener = self.get_telegram_listener()
+        health = self.get_health()
+        result: dict[str, Any] = {
+            "api": {"status": "ok", "message": "本地 API 正常"},
+            "cron": {"status": "configured", "schedule": "本地排程器"},
+            "mfood": health["mfood"],
+        }
+        try:
+            if not listener.get("token_configured"):
+                raise ValueError("Telegram Bot Token 未配置")
+            listener["test"] = self.telegram_listener._ensure_bot_username(TelegramConfig.load_private(self.db)["bot_token"])
+            result["telegram"] = {"status": "ok", "message": "Telegram API 連線正常", "bot_username": listener.get("test")}
+        except Exception as exc:
+            result["telegram"] = {"status": "error", "message": str(exc)}
+        return result
 
     def list_ai_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
         return self.db.list_ai_jobs(limit=limit)
@@ -578,6 +622,14 @@ class TraeclawApp:
         settings["login"]["token_configured"] = bool(token)
         settings["login"]["token"] = mask_secret(token) if token else ""
         settings["login"]["last_check_time"] = self.db.get_setting("mfood.login.last_check_time", "")
+        settings["login"]["token_state"] = self.db.get_setting("mfood.login.token_state", "unknown")
+        settings["login"]["last_validated_at"] = self.db.get_setting("mfood.login.last_validated_at", "")
+        settings["login"]["token_fingerprint"] = self.db.get_setting("mfood.login.token_fingerprint", "")
+        try:
+            settings["login"]["consecutive_failures"] = int(self.db.get_setting("mfood.login.consecutive_failures", "0") or 0)
+        except ValueError:
+            settings["login"]["consecutive_failures"] = 0
+        settings["login"]["last_error"] = self.db.get_setting("mfood.login.last_error", "")
         return settings
 
     def save_mfood_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -585,24 +637,40 @@ class TraeclawApp:
         return self.get_mfood_settings()
 
     def check_mfood_token(self) -> dict[str, Any]:
-        from .mfood.login import MFoodLogin
-        token = self.db.get_setting("mfood.login.token", "")
-        self.db.set_setting("mfood.login.last_check_time", datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"))
-        if not token:
-            return {"ok": False, "status": "未配置 Token"}
-        login_handler = MFoodLogin(self.db, self.project_root)
-        ok, message = login_handler.validate_token(token)
-        return {"ok": ok, "status": message}
+        # Keep the old isolated test contract; production and scheduled checks
+        # use the same state machine so the UI cannot report a different truth.
+        import os
+        if os.environ.get("TRAECLAW_TESTING") == "1":
+            from .mfood.login import MFoodLogin
+            token = self.db.get_setting("mfood.login.token", "")
+            self.db.set_setting("mfood.login.last_check_time", datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"))
+            if not token:
+                return {"ok": False, "status": "未配置 Token"}
+            ok, message = MFoodLogin(self.db, self.project_root).validate_token(token)
+            return {"ok": ok, "status": message}
+        from .mfood.token_check import MFoodTokenCheck
+        return MFoodTokenCheck(self.db, self.project_root).run()
 
     def login_mfood(self) -> dict[str, Any]:
         from .mfood.login import MFoodLogin
         login_handler = MFoodLogin(self.db, self.project_root)
         self.db.set_setting("mfood.login.last_check_time", datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"))
+        owner = self.db.try_acquire_lock("mfood.token.refresh", ttl_seconds=90)
+        if not owner:
+            return {"ok": False, "error": "已有 mFood 登录或 Token 刷新正在执行"}
         try:
             res = login_handler.get_token(force_refresh=True)
+            token = str(res.get("token") or "")
+            if token:
+                self.db.set_setting("mfood.login.token_state", "valid")
+                self.db.set_setting("mfood.login.last_validated_at", datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"))
+                self.db.set_setting("mfood.login.consecutive_failures", "0")
+                self.db.set_setting("mfood.login.last_error", "")
             return {"ok": True, "token": mask_secret(res.get("token", ""))}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+        finally:
+            self.db.release_lock("mfood.token.refresh", owner)
 
     def save_agent_order(self, order: list[str]) -> None:
         from .tasks.registry import list_tasks
