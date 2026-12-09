@@ -346,6 +346,14 @@ export async function onRequest(context) {
       return handleGetDLTOmission(url, env);
     }
 
+    if (path === "/api/lottery/crowd" && request.method === "GET") {
+      return handleGetLotteryCrowd(url, env);
+    }
+
+    if (path === "/api/lottery/crowd/fetch" && request.method === "POST") {
+      return handleFetchLotteryCrowd(request, env);
+    }
+
     if (path === "/api/restart" && request.method === "POST") {
       return jsonResponse({ ok: true, message: "Cloudflare Serverless 部署中，服务自动持续在线" });
     }
@@ -3782,6 +3790,489 @@ async function handleRunTask(taskId, request, env, triggerType = "manual") {
   });
 }
 
+async function getLotteryStrategyConfig(env) {
+  const cfg = {
+    crowdExcludeEnabled: true,
+    crowdExcludeWeight: 1.2,
+    cooldownEnabled: true,
+    fixedSsqBlue: null,
+    fixedDltBack: null,
+    raw: {}
+  };
+  if (!env || !env.DB) return cfg;
+  try {
+    const rows = await env.DB.prepare(
+      "SELECT key, value FROM settings WHERE key LIKE 'lottery.%'"
+    ).all();
+    const map = {};
+    for (const r of (rows && rows.results) || []) {
+      map[r.key] = String(r.value ?? "").trim();
+    }
+    cfg.raw = map;
+    if (map["lottery.crowd_exclude_enabled"] !== undefined) {
+      cfg.crowdExcludeEnabled = ["1", "true", "yes", "on"].includes(map["lottery.crowd_exclude_enabled"].toLowerCase());
+    }
+    if (map["lottery.crowd_exclude_weight"] !== undefined && map["lottery.crowd_exclude_weight"] !== "") {
+      const w = parseFloat(map["lottery.crowd_exclude_weight"]);
+      if (Number.isFinite(w) && w >= 0 && w <= 4) cfg.crowdExcludeWeight = w;
+    }
+    if (map["lottery.cooldown_enabled"] !== undefined) {
+      cfg.cooldownEnabled = ["1", "true", "yes", "on"].includes(map["lottery.cooldown_enabled"].toLowerCase());
+    }
+    if (map["lottery.fixed_ssq_blue"]) {
+      const b = parseInt(map["lottery.fixed_ssq_blue"], 10);
+      if (b >= 1 && b <= 16) cfg.fixedSsqBlue = b;
+    }
+    if (map["lottery.fixed_dlt_back"]) {
+      const bs = map["lottery.fixed_dlt_back"]
+        .split(/[\s,，、+]+/)
+        .map(x => parseInt(x, 10))
+        .filter(x => x >= 1 && x <= 12);
+      const uniq = Array.from(new Set(bs)).sort((a, b) => a - b);
+      if (uniq.length >= 2) cfg.fixedDltBack = uniq.slice(0, 2);
+    }
+  } catch (e) {
+    console.error("[getLotteryStrategyConfig] failed:", e);
+  }
+  return cfg;
+}
+
+async function computeRecentMissStreak(env, lotteryType, history) {
+  const streak = {};
+  if (!env || !env.DB || !history || !history.length) return streak;
+  try {
+    if (lotteryType === "dlt") {
+      const drawMap = new Map(history.map(d => [String(d.issue), new Set(d.front)]));
+      const rows = await env.DB.prepare(
+        "SELECT draw_num, main_front FROM dlt_plans ORDER BY draw_num DESC, id DESC LIMIT 12"
+      ).all();
+      const seen = new Set();
+      const settled = [];
+      for (const r of (rows && rows.results) || []) {
+        const dn = String(r.draw_num || "");
+        if (seen.has(dn) || !drawMap.has(dn)) continue;
+        seen.add(dn);
+        const nums = String(r.main_front || "").split(/[\s,]+/).map(x => parseInt(x, 10)).filter(x => x >= 1 && x <= 35);
+        if (nums.length) settled.push({ nums, win: drawMap.get(dn) });
+        if (settled.length >= 6) break;
+      }
+      settled.reverse();
+      for (const item of settled) {
+        for (let n = 1; n <= 35; n++) {
+          if (item.nums.includes(n)) streak[n] = item.win.has(n) ? 0 : (streak[n] || 0) + 1;
+          else streak[n] = Math.max(0, (streak[n] || 0) - 1);
+        }
+      }
+    } else if (lotteryType === "ssq") {
+      const drawMap = new Map(history.map(d => [String(d.issue || ""), new Set(d.reds)]));
+      const rows = await env.DB.prepare(
+        "SELECT issue_code, summary_json FROM cp_prediction_plans WHERE plan_type = 'main' ORDER BY issue_code DESC LIMIT 8"
+      ).all();
+      const settled = [];
+      for (const r of (rows && rows.results) || []) {
+        const ic = String(r.issue_code || "");
+        if (!drawMap.has(ic)) continue;
+        let sj = {};
+        try { sj = JSON.parse(r.summary_json || "{}"); } catch (_) {}
+        const raw = (sj.sample_reds && sj.sample_reds[0]) || "";
+        const nums = String(raw).split(/[\s,]+/).map(x => parseInt(x, 10)).filter(x => x >= 1 && x <= 33);
+        if (nums.length) settled.push({ nums, win: drawMap.get(ic) });
+        if (settled.length >= 6) break;
+      }
+      settled.reverse();
+      for (const item of settled) {
+        for (let n = 1; n <= 33; n++) {
+          if (item.nums.includes(n)) streak[n] = item.win.has(n) ? 0 : (streak[n] || 0) + 1;
+          else streak[n] = Math.max(0, (streak[n] || 0) - 1);
+        }
+      }
+    }
+  } catch (e) {
+    console.error("[computeRecentMissStreak] failed:", e);
+  }
+  return streak;
+}
+
+async function fetchHtmlTextSafe(url, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9"
+      }
+    });
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, html: "", error: `HTTP ${resp.status}` };
+    }
+    const html = await resp.text();
+    return { ok: true, status: resp.status, html, error: "" };
+  } catch (e) {
+    return { ok: false, status: 0, html: "", error: (e && e.message) || String(e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function ensureCrowdConsensusTable(env) {
+  if (!env || !env.DB) return;
+  try {
+    await env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS crowd_consensus (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lottery_type TEXT NOT NULL,
+        issue_code TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT '',
+        sample_size INTEGER NOT NULL DEFAULT 0,
+        pick_counts_json TEXT NOT NULL DEFAULT '{}',
+        kill_counts_json TEXT NOT NULL DEFAULT '{}',
+        hot_crowd_nums TEXT NOT NULL DEFAULT '',
+        cold_crowd_nums TEXT NOT NULL DEFAULT '',
+        raw_meta_json TEXT NOT NULL DEFAULT '{}',
+        fetched_at TEXT NOT NULL,
+        UNIQUE(lottery_type, issue_code)
+      )
+    `).run();
+  } catch (_) {}
+}
+
+function parseCjcpKillRow(html, issueCode) {
+  const kills = {};
+  if (!html) return kills;
+  const targets = new Set([String(issueCode)]);
+  if (String(issueCode).length === 5) targets.add(`20${issueCode}`);
+  if (String(issueCode).length === 7) targets.add(String(issueCode).slice(2));
+  const trRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+  let m;
+  while ((m = trRegex.exec(html)) !== null) {
+    const cells = [];
+    const tdRegex = /<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi;
+    let cm;
+    while ((cm = tdRegex.exec(m[1])) !== null) {
+      cells.push(cm[1].replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/\s+/g, " ").trim());
+    }
+    if (cells.length >= 4 && targets.has(cells[0])) {
+      for (const c of cells.slice(2)) {
+        if (/^\d{2}$/.test(c)) {
+          const n = parseInt(c, 10);
+          kills[n] = (kills[n] || 0) + 1;
+        }
+      }
+      break;
+    }
+  }
+  return kills;
+}
+
+async function fetchCrowdConsensus(env, lotteryType, targetIssue, opts = {}) {
+  const force = Boolean(opts.force);
+  const maxBall = lotteryType === "dlt" ? 35 : 33;
+  await ensureCrowdConsensusTable(env);
+
+  // Reuse existing DB cache for same issue unless force=true
+  if (!force && env && env.DB) {
+    try {
+      const cached = await env.DB.prepare(
+        "SELECT * FROM crowd_consensus WHERE lottery_type = ? AND issue_code = ? LIMIT 1"
+      ).bind(lotteryType, String(targetIssue)).first();
+      if (cached && Number(cached.sample_size) >= 3) {
+        return {
+          ok: true,
+          cached: true,
+          lottery_type: lotteryType,
+          issue_code: String(targetIssue),
+          source: cached.source || "cache",
+          sample_size: Number(cached.sample_size),
+          pickCounts: JSON.parse(cached.pick_counts_json || "{}"),
+          killCounts: JSON.parse(cached.kill_counts_json || "{}"),
+          hotCrowdNums: (cached.hot_crowd_nums || "").split(",").filter(Boolean),
+          coldCrowdNums: (cached.cold_crowd_nums || "").split(",").filter(Boolean),
+          fetched_at: cached.fetched_at,
+          errors: []
+        };
+      }
+    } catch (_) {}
+  }
+
+  const pickCounts = {};
+  let killCounts = {};
+  let sampleSize = 0;
+  const sources = [];
+  const errors = [];
+  const shortSeq = String(targetIssue).slice(-3);
+
+  if (lotteryType === "dlt") {
+    // 1. Discover 17500 BBS 7+3 contest thread for current DLT issue
+    const idxRes = await fetchHtmlTextSafe("https://www.17500.cn/dlt/", 8000);
+    if (idxRes.ok) {
+      const linkRegex = /<a[^>]+href=["']([^"']*bbs\.17500\.cn\/forum\.php\?mod=viewthread&(?:amp;)?tid=\d+[^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi;
+      let threadUrl = "";
+      let lm;
+      while ((lm = linkRegex.exec(idxRes.html)) !== null) {
+        const href = lm[1].replace(/&amp;/g, "&");
+        const title = lm[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+        if (title.includes("7+3") && (title.includes(shortSeq) || title.includes(String(targetIssue)))) {
+          threadUrl = href;
+          break;
+        }
+      }
+      if (threadUrl) {
+        for (let page = 1; page <= 3; page++) {
+          const pUrl = page === 1 ? threadUrl : `${threadUrl}&page=${page}`;
+          const pRes = await fetchHtmlTextSafe(pUrl, 8000);
+          if (!pRes.ok) {
+            errors.push(`17500_bbs_p${page}: ${pRes.error}`);
+            break;
+          }
+          const postRegex = /<td[^>]*class="t_f"[^>]*>([\s\S]*?)<\/td>/gi;
+          let pm;
+          let postIdx = 0;
+          while ((pm = postRegex.exec(pRes.html)) !== null) {
+            postIdx++;
+            if (page === 1 && postIdx === 1) continue;
+            const clean = pm[1]
+              .replace(/<div class="quote">[\s\S]*?<\/div>/gi, " ")
+              .replace(/<[^>]+>/g, " ")
+              .replace(/&nbsp;/gi, " ")
+              .replace(/\s+/g, " ")
+              .trim();
+            // Canonical contest format: "userId+02 06 08 19 20 28 31+04 07 10"
+            const plusParts = clean.split(/[+＋]/).map(s => s.trim());
+            let fNums = [];
+            if (plusParts.length >= 3) {
+              const cand = (plusParts[1].match(/\b0?([1-9]|[12]\d|3[0-5])\b/g) || []).map(x => parseInt(x, 10));
+              const candB = (plusParts[2].match(/\b0?([1-9]|1[0-2])\b/g) || []).map(x => parseInt(x, 10));
+              if (new Set(cand).size === 7 && cand.length === 7 && new Set(candB).size >= 2) {
+                fNums = cand;
+              }
+            } else if (plusParts.length === 2) {
+              const cand = (plusParts[0].match(/\b0?([1-9]|[12]\d|3[0-5])\b/g) || []).map(x => parseInt(x, 10));
+              const candB = (plusParts[1].match(/\b0?([1-9]|1[0-2])\b/g) || []).map(x => parseInt(x, 10));
+              if (cand.length >= 7 && new Set(cand.slice(-7)).size === 7 && new Set(candB.slice(0, 3)).size >= 2) {
+                fNums = cand.slice(-7);
+              }
+            }
+            if (fNums.length === 7) {
+              sampleSize++;
+              for (const n of fNums) pickCounts[n] = (pickCounts[n] || 0) + 1;
+            }
+          }
+        }
+        if (sampleSize > 0) sources.push("17500_bbs_7+3");
+      } else {
+        errors.push(`17500_dlt: 未找到第${targetIssue}期7+3竞赛帖`);
+      }
+    } else {
+      errors.push(`17500_dlt_idx: ${idxRes.error}`);
+    }
+
+    // 2. Fetch cjcp expert kill table
+    const cjcpRes = await fetchHtmlTextSafe("https://zst.cjcp.cn/shdd/dlt-qianqu.html", 8000);
+    if (cjcpRes.ok) {
+      killCounts = parseCjcpKillRow(cjcpRes.html, targetIssue);
+      if (Object.keys(killCounts).length > 0) sources.push("cjcp_shdd");
+    } else {
+      errors.push(`cjcp_dlt: ${cjcpRes.error}`);
+    }
+  } else {
+    // SSQ: 17500 index articles (body-only parse) + cjcp expert kill table
+    const idxRes = await fetchHtmlTextSafe("https://www.17500.cn/ssq/", 8000);
+    if (idxRes.ok) {
+      const linkRegex = /<a[^>]+href=["'](\/arts\/detail-\d+\.html)["'][^>]*>([\s\S]*?)<\/a>/gi;
+      const artLinks = [];
+      const seenUrl = new Set();
+      let lm;
+      while ((lm = linkRegex.exec(idxRes.html)) !== null) {
+        const path = lm[1];
+        const title = lm[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+        if (seenUrl.has(path)) continue;
+        if (title.includes(String(targetIssue)) || title.includes(`${shortSeq}期`)) {
+          seenUrl.add(path);
+          artLinks.push(path);
+          if (artLinks.length >= 6) break;
+        }
+      }
+      for (const path of artLinks) {
+        const aRes = await fetchHtmlTextSafe(`https://www.17500.cn${path}`, 7000);
+        if (!aRes.ok) {
+          errors.push(`17500_art: ${aRes.error}`);
+          if (aRes.status === 429) break;
+          continue;
+        }
+        // Restrict strictly to main article body (before sidebar/related lists)
+        let bodyHtml = aRes.html;
+        const bodyMatch = bodyHtml.match(/<div[^>]*class="[^"]*(?:art-content|article-content|content_txt|news_content)[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+        if (bodyMatch) {
+          bodyHtml = bodyMatch[1];
+        } else {
+          // Cut off before related articles marker
+          const cutIdx = bodyHtml.search(/相关推荐|猜你喜欢|热门文章|【[^】]{1,12}】双色球第/);
+          if (cutIdx > 500) bodyHtml = bodyHtml.slice(0, cutIdx);
+        }
+        const text = bodyHtml
+          .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ")
+          .replace(/<[^>]+>/g, "\n");
+        const picked = new Set();
+        for (const rawLine of text.split("\n")) {
+          const line = rawLine.trim();
+          if (!line || line.includes("错") || line.includes("开奖")) continue;
+          if (/15\+4|9\+2|18红|20红|红[2-6]胆|复式[：:]/.test(line)) {
+            const redPart = line.split(/[+＋]/)[0];
+            const nums = (redPart.match(/\b0?([1-9]|[12]\d|3[0-3])\b/g) || []).map(x => parseInt(x, 10));
+            if (nums.length >= 2 && nums.length <= 20) {
+              for (const n of nums) picked.add(n);
+            }
+          }
+        }
+        if (picked.size >= 2) {
+          sampleSize++;
+          for (const n of picked) pickCounts[n] = (pickCounts[n] || 0) + 1;
+        }
+      }
+      if (sampleSize > 0) sources.push("17500_arts");
+    } else {
+      errors.push(`17500_ssq_idx: ${idxRes.error}`);
+    }
+
+    const cjcpRes = await fetchHtmlTextSafe("https://zst.cjcp.cn/shdd/ssq-hq.html", 8000);
+    if (cjcpRes.ok) {
+      killCounts = parseCjcpKillRow(cjcpRes.html, targetIssue);
+      if (Object.keys(killCounts).length > 0) sources.push("cjcp_shdd");
+    } else {
+      errors.push(`cjcp_ssq: ${cjcpRes.error}`);
+    }
+  }
+
+  const allBalls = Array.from({ length: maxBall }, (_, i) => i + 1);
+  const byHot = [...allBalls].sort((a, b) => (pickCounts[b] || 0) - (pickCounts[a] || 0) || a - b);
+  const byCold = [...allBalls].sort((a, b) => (pickCounts[a] || 0) - (pickCounts[b] || 0) || a - b);
+  const hotCrowdNums = sampleSize > 0 ? byHot.slice(0, 8).map(n => String(n).padStart(2, "0")) : [];
+  const coldCrowdNums = sampleSize > 0 ? byCold.slice(0, 8).map(n => String(n).padStart(2, "0")) : [];
+  const fetchedAt = new Date().toISOString();
+
+  if (env && env.DB && (sampleSize > 0 || Object.keys(killCounts).length > 0)) {
+    try {
+      await env.DB.prepare(`
+        INSERT OR REPLACE INTO crowd_consensus (
+          lottery_type, issue_code, source, sample_size,
+          pick_counts_json, kill_counts_json, hot_crowd_nums, cold_crowd_nums,
+          raw_meta_json, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        lotteryType,
+        String(targetIssue),
+        sources.join("+") || "none",
+        sampleSize,
+        JSON.stringify(pickCounts),
+        JSON.stringify(killCounts),
+        hotCrowdNums.join(","),
+        coldCrowdNums.join(","),
+        JSON.stringify({ errors }),
+        fetchedAt
+      ).run();
+    } catch (e) {
+      console.error("[fetchCrowdConsensus] DB write failed:", e);
+    }
+  }
+
+  return {
+    ok: sampleSize > 0 || Object.keys(killCounts).length > 0,
+    cached: false,
+    lottery_type: lotteryType,
+    issue_code: String(targetIssue),
+    source: sources.join("+") || "none",
+    sample_size: sampleSize,
+    pickCounts,
+    killCounts,
+    hotCrowdNums,
+    coldCrowdNums,
+    fetched_at: fetchedAt,
+    errors
+  };
+}
+
+function computeCrowdPenalties(pickCounts, sampleSize, maxBall, weight, scoreMap = null) {
+  const penalties = {};
+  const excludedTop = [];
+  if (!sampleSize || sampleSize < 3 || !weight || weight <= 0) {
+    return { penalties, excludedTop };
+  }
+  let total = 0;
+  for (let n = 1; n <= maxBall; n++) total += Number(pickCounts[n] || pickCounts[String(n)] || 0);
+  const avg = total / maxBall;
+  if (avg <= 0) return { penalties, excludedTop };
+
+  // Calibrate penalty to the actual model score spread (rank 1 minus rank 15) so λ=0.6/1.2/2.0 visibly separates Plan B from Plan A
+  let spread = 2.5;
+  if (scoreMap) {
+    const vals = Object.values(scoreMap).filter(v => Number.isFinite(v)).sort((a, b) => b - a);
+    if (vals.length >= 16) {
+      spread = Math.max(1.5, vals[0] - vals[15]);
+    }
+  }
+
+  const ranked = Array.from({ length: maxBall }, (_, i) => i + 1)
+    .map(n => ({ n, c: Number(pickCounts[n] || pickCounts[String(n)] || 0) }))
+    .sort((a, b) => b.c - a.c || a.n - b.n);
+
+  // Penalize the Top 8 most crowded balls above average
+  for (const item of ranked.slice(0, 8)) {
+    if (item.c > avg) {
+      const excess = (item.c - avg) / Math.max(0.5, avg);
+      const pen = Math.min(spread * 1.8 * weight, weight * (0.45 + excess * 0.75) * spread * 0.55);
+      penalties[item.n] = pen;
+      excludedTop.push({ num: String(item.n).padStart(2, "0"), count: item.c, penalty: Number(pen.toFixed(2)) });
+    }
+  }
+  return { penalties, excludedTop };
+}
+
+async function handleGetLotteryCrowd(url, env) {
+  await ensureCrowdConsensusTable(env);
+  const cfg = await getLotteryStrategyConfig(env);
+  let dltLatest = null, ssqLatest = null;
+  if (env && env.DB) {
+    try {
+      dltLatest = await env.DB.prepare("SELECT * FROM crowd_consensus WHERE lottery_type = 'dlt' ORDER BY issue_code DESC LIMIT 1").first();
+      ssqLatest = await env.DB.prepare("SELECT * FROM crowd_consensus WHERE lottery_type = 'ssq' ORDER BY issue_code DESC LIMIT 1").first();
+    } catch (_) {}
+  }
+  return jsonResponse({ ok: true, config: cfg, dlt: dltLatest, ssq: ssqLatest });
+}
+
+async function handleFetchLotteryCrowd(request, env) {
+  let type = "dlt";
+  let issue = "";
+  try {
+    const body = await request.json();
+    if (body && (body.type === "ssq" || body.type === "dlt")) type = body.type;
+    if (body && body.issue_code) issue = String(body.issue_code).trim();
+  } catch (_) {}
+
+  if (!issue && env && env.DB) {
+    try {
+      if (type === "dlt") {
+        const latest = await env.DB.prepare("SELECT draw_num FROM dlt_results ORDER BY draw_num DESC LIMIT 1").first();
+        if (latest && latest.draw_num) {
+          const y = parseInt(String(latest.draw_num).slice(0, 2), 10) || 26;
+          const seq = parseInt(String(latest.draw_num).slice(2), 10) || 139;
+          issue = seq >= 155 ? `${String(y + 1).padStart(2, "0")}001` : `${String(y).padStart(2, "0")}${String(seq + 1).padStart(3, "0")}`;
+        }
+      } else {
+        const latest = await env.DB.prepare("SELECT issue_code FROM ssq_draws ORDER BY issue_code DESC LIMIT 1").first();
+        if (latest && latest.issue_code) issue = String(Number(latest.issue_code) + 1);
+      }
+    } catch (_) {}
+  }
+  if (!issue) issue = type === "dlt" ? "26140" : "2026141";
+
+  const res = await fetchCrowdConsensus(env, type, issue, { force: true });
+  return jsonResponse(res);
+}
+
 function computeAdaptiveDLTWeights(history) {
   const nWin = history.length;
   if (nWin < 15) {
@@ -4114,6 +4605,14 @@ async function handleDLTRecommend(env) {
     }
   }
 
+  // Load strategy switches (v10.0 anti-crowding + mild cooldown + optional fixed back)
+  const cfg = await getLotteryStrategyConfig(env);
+  const missStreak = cfg.cooldownEnabled ? await computeRecentMissStreak(env, "dlt", history) : {};
+  let crowdData = null;
+  let crowdPenalties = {};
+  let crowdExcludedTop = [];
+
+  const baseFrontScores = {};
   const frontScores = {};
   for (let n = 1; n <= 35; n++) {
     let s = 0;
@@ -4138,128 +4637,159 @@ async function handleDLTRecommend(env) {
     if (last1F.has(n - 1) || last1F.has(n + 1)) s += 0.75;
     if ((last1F.has(n - 1) && last2F.has(n - 2)) || (last1F.has(n + 1) && last2F.has(n + 2))) s += 0.65;
     if ((tailFreq[n % 10] || 0) >= 3) s += 0.25;
-    if (n >= 12 && n <= 29) s += 0.35;
+    // v10.0: removed hardcoded (n >= 12 && n <= 29) bias to eliminate high-zone blind spot
     let bestAdj = 0;
     if (n > 1) bestAdj = Math.max(bestAdj, (consecCo[`${n - 1}_${n}`] || 0) * 0.12 * adapt.wConsec);
     if (n < 35) bestAdj = Math.max(bestAdj, (consecCo[`${n}_${n + 1}`] || 0) * 0.12 * adapt.wConsec);
 
     const zIdx = n <= 12 ? 0 : (n <= 24 ? 1 : 2);
     s *= adapt.wZone[zIdx];
-    frontScores[n] = s + bestAdj;
+    let cleanScore = s + bestAdj;
+    if (cfg.cooldownEnabled && (missStreak[n] || 0) >= 3) {
+      cleanScore -= Math.min(2.0, (missStreak[n] - 2) * 0.6);
+    }
+    baseFrontScores[n] = cleanScore;
+    frontScores[n] = cleanScore;
   }
 
-  // Zone-balanced seed pool (1-12, 13-24, 25-35)
+  if (cfg.crowdExcludeEnabled && cfg.crowdExcludeWeight > 0) {
+    try {
+      crowdData = await fetchCrowdConsensus(env, "dlt", nextDraw, { force: false });
+      if (crowdData && crowdData.sample_size >= 3) {
+        const res = computeCrowdPenalties(crowdData.pickCounts, crowdData.sample_size, 35, cfg.crowdExcludeWeight, baseFrontScores);
+        crowdPenalties = res.penalties;
+        crowdExcludedTop = res.excludedTop;
+      }
+    } catch (e) {
+      console.error("[handleDLTRecommend] crowd fetch fallback:", e);
+    }
+  }
+  const crowdActive = cfg.crowdExcludeEnabled && crowdExcludedTop.length > 0;
+  if (crowdActive) {
+    for (let n = 1; n <= 35; n++) {
+      frontScores[n] = baseFrontScores[n] - (crowdPenalties[n] || 0);
+    }
+  }
+
+  // Helper to select zone-balanced front 8 / 9 / 10 / 11 with Zone-3 floor
   const rangeArr = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
-  const z1 = rangeArr(1, 12).sort((a, b) => frontScores[b] - frontScores[a] || a - b);
-  const z2 = rangeArr(13, 24).sort((a, b) => frontScores[b] - frontScores[a] || a - b);
-  const z3 = rangeArr(25, 35).sort((a, b) => frontScores[b] - frontScores[a] || a - b);
+  function selectDLTFrontSet(scoreMap) {
+    const z1 = rangeArr(1, 12).sort((a, b) => scoreMap[b] - scoreMap[a] || a - b);
+    const z2 = rangeArr(13, 24).sort((a, b) => scoreMap[b] - scoreMap[a] || a - b);
+    const z3 = rangeArr(25, 35).sort((a, b) => scoreMap[b] - scoreMap[a] || a - b);
 
-  const seedSet = new Set([...z1.slice(0, 4), ...z2.slice(0, 4), ...z3.slice(0, 4)]);
-  const allFrontSorted = rangeArr(1, 35).sort((a, b) => frontScores[b] - frontScores[a] || a - b);
-  for (const n of allFrontSorted) {
-    if (seedSet.size >= 15) break;
-    seedSet.add(n);
-  }
-  const candidatePool = Array.from(seedSet).sort((a, b) => frontScores[b] - frontScores[a] || a - b);
-  const top13 = candidatePool.slice(0, 13);
-
-  let bestF8 = null;
-  let bestF8Score = -1e9;
-  for (const f8c of getCombinations(top13, 8)) {
-    const zCnt = [
-      f8c.filter(x => x >= 1 && x <= 12).length,
-      f8c.filter(x => x >= 13 && x <= 24).length,
-      f8c.filter(x => x >= 25 && x <= 35).length
-    ];
-    if (Math.min(...zCnt) < 1 || Math.max(...zCnt) > 4) continue;
-    const oddCnt = f8c.filter(x => x % 2 === 1).length;
-    if (oddCnt < 2 || oddCnt > 6) continue;
-    const fSum = f8c.reduce((a, b) => a + b, 0);
-    if (fSum < 95 || fSum > 195) continue;
-
-    let sc = f8c.reduce((acc, x) => acc + frontScores[x], 0);
-    const sf8 = [...f8c].sort((a, b) => a - b);
-    for (let i = 0; i < sf8.length; i++) {
-      for (let j = i + 1; j < sf8.length; j++) {
-        sc += (coF[`${sf8[i]}_${sf8[j]}`] || 0) * 0.08;
-      }
+    const seedSet = new Set([...z1.slice(0, 4), ...z2.slice(0, 4), ...z3.slice(0, 4)]);
+    const allSorted = rangeArr(1, 35).sort((a, b) => scoreMap[b] - scoreMap[a] || a - b);
+    for (const n of allSorted) {
+      if (seedSet.size >= 15) break;
+      seedSet.add(n);
     }
-    let consec = 0;
-    let consecBonus = 0;
-    for (let i = 0; i < 7; i++) {
-      const a = sf8[i];
-      const b = sf8[i + 1];
-      if (b - a === 1) {
-        consec++;
-        const pk = `${a}_${b}`;
-        consecBonus += (consecCo[pk] || 0) * 0.15 * adapt.wConsec;
-        const gcp = cpOm[pk] !== undefined ? cpOm[pk] : 999;
-        if (gcp <= 9 || (gcp >= 25 && gcp <= 34)) consecBonus += 0.25;
-        if (last1F.has(a - 1) && last1F.has(b + 1)) consecBonus -= 0.35;
-      }
-    }
-    if (consec >= 1 && consec <= 2) sc += (0.90 + consecBonus) * adapt.wConsec;
+    const candPool = Array.from(seedSet).sort((a, b) => scoreMap[b] - scoreMap[a] || a - b);
+    const top13 = candPool.slice(0, 13);
 
-    const tails = {};
-    for (const x of sf8) tails[x % 10] = (tails[x % 10] || 0) + 1;
-    const sameTails = Object.values(tails).filter(v => v >= 2).length;
-    if (sameTails >= 1 && sameTails <= 3) sc += 0.60;
+    let best8 = null;
+    let best8Sc = -1e9;
+    for (const f8c of getCombinations(top13, 8)) {
+      const zCnt = [
+        f8c.filter(x => x >= 1 && x <= 12).length,
+        f8c.filter(x => x >= 13 && x <= 24).length,
+        f8c.filter(x => x >= 25 && x <= 35).length
+      ];
+      // Enforce >=2 in Zone 3 (25-35) to prevent high-zone vacuum
+      if (zCnt[0] < 1 || zCnt[1] < 1 || zCnt[2] < 2 || Math.max(...zCnt) > 4) continue;
+      const oddCnt = f8c.filter(x => x % 2 === 1).length;
+      if (oddCnt < 2 || oddCnt > 6) continue;
+      const fSum = f8c.reduce((a, b) => a + b, 0);
+      if (fSum < 95 || fSum > 205) continue;
 
-    const rep = sf8.filter(x => last1F.has(x)).length;
-    if (rep >= 1 && rep <= 2) sc += 0.70 * adapt.wRepeat;
-    else if (rep >= 4) sc -= 1.2 * (2.0 - adapt.wRepeat);
-
-    const roads = [0, 1, 2].map(r => sf8.filter(x => x % 3 === r).length);
-    if (Math.min(...roads) >= 2) sc += 0.50;
-
-    if (sc > bestF8Score) {
-      bestF8Score = sc;
-      bestF8 = sf8;
-    }
-  }
-  if (!bestF8) bestF8 = candidatePool.slice(0, 8).sort((a, b) => a - b);
-
-  const remFront = allFrontSorted.filter(x => !bestF8.includes(x));
-  function rankExpandFront(currSet, remList) {
-    let bestN = remList[0];
-    let bestSc = -1e9;
-    const zCnt = [
-      currSet.filter(x => x >= 1 && x <= 12).length,
-      currSet.filter(x => x >= 13 && x <= 24).length,
-      currSet.filter(x => x >= 25 && x <= 35).length
-    ];
-    const minZ = zCnt.indexOf(Math.min(...zCnt));
-    for (const n of remList.slice(0, 10)) {
-      let sc = frontScores[n];
-      for (const c of currSet) {
-        const k = `${Math.min(n, c)}_${Math.max(n, c)}`;
-        sc += (coF[k] || 0) * 0.06;
-        if (Math.abs(n - c) === 1) {
-          const otherSide = n - (c - n);
-          if (!currSet.includes(otherSide)) {
-            sc += (0.45 + (consecCo[k] || 0) * 0.12) * adapt.wConsec;
-          }
+      let sc = f8c.reduce((acc, x) => acc + scoreMap[x], 0);
+      const sf8 = [...f8c].sort((a, b) => a - b);
+      for (let i = 0; i < sf8.length; i++) {
+        for (let j = i + 1; j < sf8.length; j++) {
+          sc += (coF[`${sf8[i]}_${sf8[j]}`] || 0) * 0.08;
         }
       }
-      const nZ = n <= 12 ? 0 : (n <= 24 ? 1 : 2);
-      if (nZ === minZ) sc += 0.45;
-      if (sc > bestSc) {
-        bestSc = sc;
-        bestN = n;
+      let consec = 0;
+      let consecBonus = 0;
+      for (let i = 0; i < 7; i++) {
+        const a = sf8[i];
+        const b = sf8[i + 1];
+        if (b - a === 1) {
+          consec++;
+          const pk = `${a}_${b}`;
+          consecBonus += (consecCo[pk] || 0) * 0.15 * adapt.wConsec;
+          const gcp = cpOm[pk] !== undefined ? cpOm[pk] : 999;
+          if (gcp <= 9 || (gcp >= 25 && gcp <= 34)) consecBonus += 0.25;
+          if (last1F.has(a - 1) && last1F.has(b + 1)) consecBonus -= 0.35;
+        }
+      }
+      if (consec >= 1 && consec <= 2) sc += (0.90 + consecBonus) * adapt.wConsec;
+
+      const tails = {};
+      for (const x of sf8) tails[x % 10] = (tails[x % 10] || 0) + 1;
+      const sameTails = Object.values(tails).filter(v => v >= 2).length;
+      if (sameTails >= 1 && sameTails <= 3) sc += 0.60;
+
+      const rep = sf8.filter(x => last1F.has(x)).length;
+      if (rep >= 1 && rep <= 2) sc += 0.70 * adapt.wRepeat;
+      else if (rep >= 4) sc -= 1.2 * (2.0 - adapt.wRepeat);
+
+      const roads = [0, 1, 2].map(r => sf8.filter(x => x % 3 === r).length);
+      if (Math.min(...roads) >= 2) sc += 0.50;
+
+      if (sc > best8Sc) {
+        best8Sc = sc;
+        best8 = sf8;
       }
     }
-    return bestN;
+    if (!best8) best8 = [...z1.slice(0, 3), ...z2.slice(0, 3), ...z3.slice(0, 2)].sort((a, b) => a - b);
+
+    const rem = allSorted.filter(x => !best8.includes(x));
+    function rankExpand(currSet, remList) {
+      let bestN = remList[0];
+      let bestSc = -1e9;
+      const zCnt = [
+        currSet.filter(x => x >= 1 && x <= 12).length,
+        currSet.filter(x => x >= 13 && x <= 24).length,
+        currSet.filter(x => x >= 25 && x <= 35).length
+      ];
+      const minZ = zCnt[2] < 3 ? 2 : zCnt.indexOf(Math.min(...zCnt));
+      for (const n of remList.slice(0, 10)) {
+        let sc = scoreMap[n];
+        for (const c of currSet) {
+          const k = `${Math.min(n, c)}_${Math.max(n, c)}`;
+          sc += (coF[k] || 0) * 0.06;
+          if (Math.abs(n - c) === 1) {
+            const otherSide = n - (c - n);
+            if (!currSet.includes(otherSide)) {
+              sc += (0.45 + (consecCo[k] || 0) * 0.12) * adapt.wConsec;
+            }
+          }
+        }
+        const nZ = n <= 12 ? 0 : (n <= 24 ? 1 : 2);
+        if (nZ === minZ) sc += 0.55;
+        if (sc > bestSc) { bestSc = sc; bestN = n; }
+      }
+      return bestN;
+    }
+
+    const f8 = [...best8];
+    const n9 = rankExpand(f8, rem); rem.splice(rem.indexOf(n9), 1);
+    const f9 = [...f8, n9].sort((a, b) => a - b);
+    const n10 = rankExpand(f9, rem); rem.splice(rem.indexOf(n10), 1);
+    const f10 = [...f9, n10].sort((a, b) => a - b);
+    const n11 = rankExpand(f10, rem);
+    const f11 = [...f10, n11].sort((a, b) => a - b);
+    const dan1 = [...f9].sort((a, b) => scoreMap[b] - scoreMap[a] || a - b)[0];
+    const tuo8 = f9.filter(x => x !== dan1);
+    return { f8, f9, f10, f11, dan1, tuo8 };
   }
 
-  const f8Nums = [...bestF8];
-  const n9 = rankExpandFront(f8Nums, remFront);
-  const f9Nums = [...f8Nums, n9].sort((a, b) => a - b);
-  remFront.splice(remFront.indexOf(n9), 1);
-  const n10 = rankExpandFront(f9Nums, remFront);
-  const f10Nums = [...f9Nums, n10].sort((a, b) => a - b);
-  remFront.splice(remFront.indexOf(n10), 1);
-  const n11 = rankExpandFront(f10Nums, remFront);
-  const f11Nums = [...f10Nums, n11].sort((a, b) => a - b);
+  const planA = selectDLTFrontSet(baseFrontScores);
+  const planB = crowdActive ? selectDLTFrontSet(frontScores) : planA;
+  const f8Nums = planB.f8;
+  const f10Nums = planB.f10;
+  const f11Nums = planB.f11;
 
   // 5. Back Zone (1..12, pick 2) Multi-Factor Scoring
   const omB = {}, bf10 = {}, bf25 = {}, bf60 = {}, bTrans = {}, bPair = {};
@@ -4313,8 +4843,8 @@ async function handleDLTRecommend(env) {
     backScores[b] = bs;
   }
 
-  const f11Set = new Set(f11Nums);
-  const allowedBack = rangeArr(1, 12).filter(b => !f11Set.has(b));
+  // v10.0: Back zone (1..12) is 100% INDEPENDENT of front zone (NO front/back overlap ban!)
+  const allowedBack = rangeArr(1, 12);
   let bestB2 = allowedBack.slice(0, 2);
   let bestB2Score = -1e9;
   for (const [b1, b2] of getCombinations(allowedBack, 2)) {
@@ -4328,27 +4858,50 @@ async function handleDLTRecommend(env) {
       bestB2 = [b1, b2];
     }
   }
+  const backIsFixed = Boolean(cfg.fixedDltBack && cfg.fixedDltBack.length === 2);
+  const finalBack2 = backIsFixed ? cfg.fixedDltBack : bestB2.sort((a, b) => a - b);
 
   const baseFront = [...f8Nums].sort((a, b) => frontScores[b] - frontScores[a]).slice(0, 5).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
   const front8 = f8Nums.map(n => String(n).padStart(2, "0"));
+  const front8PlanA = planA.f8.map(n => String(n).padStart(2, "0"));
+  const dan1Str = String(planB.dan1).padStart(2, "0");
+  const tuo8Str = planB.tuo8.map(n => String(n).padStart(2, "0"));
   const front10 = f10Nums.map(n => String(n).padStart(2, "0"));
   const front11 = f11Nums.map(n => String(n).padStart(2, "0"));
-  const baseBack = bestB2.sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+  const baseBack = finalBack2.map(n => String(n).padStart(2, "0"));
 
-  // Invariant assertions: unique items per zone, 0-overlap between front11 and baseBack
+  // Invariant assertions: unique items per zone (front & back are independent drums!)
   if (new Set(front8).size !== 8 || new Set(front10).size !== 10 || new Set(front11).size !== 11 || new Set(baseBack).size !== 2) {
     throw new Error("DLT invariant check failed: duplicate numbers in pool");
   }
-  const f11CheckSet = new Set(front11);
-  if (baseBack.some(b => f11CheckSet.has(b))) {
-    throw new Error("DLT invariant check failed: front/back overlap");
-  }
 
   const nowStr = new Date().toISOString().replace("T", " ").slice(0, 19);
+  const strategyModel = crowdActive ? "dlt-v10.0-crowd" : "dlt-v10.0-clean";
+  const crowdStatusTag = !cfg.crowdExcludeEnabled
+    ? "[网上排除开关: 关闭]"
+    : crowdActive
+      ? `[网上反拥挤开启 λ=${cfg.crowdExcludeWeight} | 样本=${crowdData.sample_size}份 | 避开扎堆: ${crowdExcludedTop.map(x => x.num).join(",")}]`
+      : `[网上反拥挤开启 | 暂未抓到本期样本(${(crowdData && crowdData.errors && crowdData.errors[0]) || "降级为纯模型"})]`;
+  const backLabel = backIsFixed ? `后区 ${baseBack.join(",")}(固定守号)` : `后区 ${baseBack.join(",")}(独立选号/可用自守)`;
 
   if (env.DB) {
     try {
       const singlesDetail = JSON.stringify([
+        {
+          ticket_type: "plan_a_baseline",
+          label: "方案A-纯模型8+2",
+          front: front8PlanA.join(" "),
+          back: baseBack.join(" ")
+        },
+        {
+          ticket_type: "dan1_tuo8",
+          label: "冲二等-1胆8拖(140元)",
+          dan: dan1Str,
+          tuo: tuo8Str.join(" "),
+          front: [dan1Str, ...tuo8Str].sort().join(" "),
+          back: baseBack.join(" "),
+          cost: 140
+        },
         {
           ticket_type: "budget_500",
           label: "500元档",
@@ -4372,36 +4925,53 @@ async function handleDLTRecommend(env) {
       `).bind(
         nextDraw,
         nowStr,
-        1540.0,
-        "dlt-v9.0-adaptive",
+        140.0,
+        strategyModel,
         baseFront.join(","),
         front11.join(","),
         baseBack.join(","),
         "8+2",
         front8.join(" "),
         baseBack.join(" "),
-        2,
+        4,
         singlesDetail,
-        `${adapt.label}。前后区严格去重零重复；前区融合多周期指数衰减、马尔可夫转移、KNN相似与经验Hazard危险率、2连号遗漏协同（核心胆码${baseFront.join(",")}）；后区排斥前区占号并结合二项遗漏回补主防${baseBack.join(",")}。`,
-        "v9.0",
+        `[v10.0 冲二等主区聚焦] ${crowdStatusTag} 冷却=${cfg.cooldownEnabled ? "开" : "关"}；已解除前后区互斥与12-29偏置、三区保底；方案A基准前区=${front8PlanA.join(",")}；1胆8拖=胆${dan1Str}+拖${tuo8Str.join(",")}。`,
+        "v10.0",
         nowStr
       ).run();
 
       await env.DB.prepare(`
         INSERT OR REPLACE INTO settings (key, value, updated_at)
         VALUES ('dlt.adaptive_weights', ?, datetime('now'))
-      `).bind(JSON.stringify(adapt)).run();
+      `).bind(JSON.stringify({ ...adapt, crowdActive, crowdExcludedTop, cooldownEnabled: cfg.cooldownEnabled })).run();
     } catch (e) {
       console.error("Failed to store dlt_plans:", e);
     }
   }
 
-  const summaryText = `第 ${nextDraw} 期预测\n${adapt.label}\n 8+2:  前区 ${front8.join(",")}，后区 ${baseBack.join(",")}，成本 112 元\n10+2: 前区 ${front10.join(",")}，后区 ${baseBack.join(",")}，成本 504 元\n11+2: 前区 ${front11.join(",")}，后区 ${baseBack.join(",")}，成本 924 元`;
+  const summaryLines = [
+    `第 ${nextDraw} 期大乐透预测（v10.0 冲二等版）`,
+    crowdStatusTag,
+    `【主推 8+2（112元）】前区 ${front8.join(",")}｜${backLabel}`,
+    `【冲二等 1胆+8拖（140元,覆盖9前区）】胆 ${dan1Str} + 拖 ${tuo8Str.join(",")}｜${backLabel}`,
+  ];
+  if (crowdActive) {
+    summaryLines.push(`【方案A 纯模型对照 8+2】前区 ${front8PlanA.join(",")}`);
+  }
+  summaryLines.push(`参考 10+2: 前区 ${front10.join(",")}（504元）`);
+  summaryLines.push(`参考 11+2: 前区 ${front11.join(",")}（924元）`);
+  const summaryText = summaryLines.join("\n");
 
   return {
     ok: true,
     draw_num: nextDraw,
+    strategy_model: strategyModel,
+    crowd_active: crowdActive,
+    crowd_excluded: crowdExcludedTop,
     front8,
+    front8_plan_a: front8PlanA,
+    dan1: dan1Str,
+    tuo8: tuo8Str,
     front10,
     front11,
     baseBack,
@@ -4419,9 +4989,10 @@ async function handleCPPredict(env) {
       if (ssqLatest && ssqLatest.issue_code) {
         nextIssue = String(Number(ssqLatest.issue_code) + 1);
       }
-      const rows = await env.DB.prepare("SELECT red1, red2, red3, red4, red5, red6, blue FROM ssq_draws ORDER BY issue_code DESC LIMIT 180").all();
+      const rows = await env.DB.prepare("SELECT issue_code, red1, red2, red3, red4, red5, red6, blue FROM ssq_draws ORDER BY issue_code DESC LIMIT 180").all();
       if (rows && rows.results && rows.results.length > 0) {
         history = rows.results.slice().reverse().map(d => ({
+          issue: String(d.issue_code || ""),
           reds: [Number(d.red1), Number(d.red2), Number(d.red3), Number(d.red4), Number(d.red5), Number(d.red6)].sort((a, b) => a - b),
           blue: Number(d.blue)
         }));
@@ -4475,6 +5046,14 @@ async function handleCPPredict(env) {
     om[n] = g;
   }
 
+  // Load strategy switches (v10.0 anti-crowding + mild cooldown + optional fixed blue)
+  const cfg = await getLotteryStrategyConfig(env);
+  const missStreak = cfg.cooldownEnabled ? await computeRecentMissStreak(env, "ssq", history) : {};
+  let crowdData = null;
+  let crowdPenalties = {};
+  let crowdExcludedTop = [];
+
+  const baseScores = {};
   for (let n = 1; n <= 33; n++) {
     let s = (rc[n] * 1.0 + sc[n] * 0.5) * adapt.wHot;
     if (om[n] >= 3 && om[n] <= 6) s += 0.80 * adapt.wHazard;
@@ -4491,47 +5070,92 @@ async function handleCPPredict(env) {
     }
     const zIdx = n <= 11 ? 0 : (n <= 22 ? 1 : 2);
     s *= adapt.wZone[zIdx];
-    scores[n] = s + bestAdj;
+    let cleanS = s + bestAdj;
+    if (cfg.cooldownEnabled && (missStreak[n] || 0) >= 3) {
+      cleanS -= Math.min(2.0, (missStreak[n] - 2) * 0.6);
+    }
+    baseScores[n] = cleanS;
+    scores[n] = cleanS;
+  }
+
+  if (cfg.crowdExcludeEnabled && cfg.crowdExcludeWeight > 0) {
+    try {
+      crowdData = await fetchCrowdConsensus(env, "ssq", nextIssue, { force: false });
+      if (crowdData && crowdData.sample_size >= 3) {
+        const res = computeCrowdPenalties(crowdData.pickCounts, crowdData.sample_size, 33, cfg.crowdExcludeWeight, baseScores);
+        crowdPenalties = res.penalties;
+        crowdExcludedTop = res.excludedTop;
+      }
+    } catch (e) {
+      console.error("[handleCPPredict] crowd fetch fallback:", e);
+    }
+  }
+  const crowdActive = cfg.crowdExcludeEnabled && crowdExcludedTop.length > 0;
+  if (crowdActive) {
+    for (let n = 1; n <= 33; n++) {
+      scores[n] = baseScores[n] - (crowdPenalties[n] || 0);
+    }
   }
 
   const rangeArr = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
-  const z1 = rangeArr(1, 11).sort((a, b) => scores[b] - scores[a] || a - b);
-  const z2 = rangeArr(12, 22).sort((a, b) => scores[b] - scores[a] || a - b);
-  const z3 = rangeArr(23, 33).sort((a, b) => scores[b] - scores[a] || a - b);
+  function selectSSQRedPool(scoreMap) {
+    const z1 = rangeArr(1, 11).sort((a, b) => scoreMap[b] - scoreMap[a] || a - b);
+    const z2 = rangeArr(12, 22).sort((a, b) => scoreMap[b] - scoreMap[a] || a - b);
+    const z3 = rangeArr(23, 33).sort((a, b) => scoreMap[b] - scoreMap[a] || a - b);
 
-  const base6 = [z1[0], z1[1], z2[0], z2[1], z3[0], z3[1]];
-  const rem = rangeArr(1, 33).sort((a, b) => scores[b] - scores[a] || a - b).filter(x => !base6.includes(x));
-
-  const curr = [...base6];
-  for (let step = 0; step < 6; step++) {
-    let bestN = rem[0];
-    let bestVal = -1e9;
-    for (const n of rem.slice(0, 6)) {
-      let val = scores[n];
-      for (const c of curr) {
-        const k = `${Math.min(n, c)}_${Math.max(n, c)}`;
-        val += (co[k] || 0) * 0.15;
-        if (Math.abs(n - c) === 1) {
-          const otherSide = n - (c - n);
-          if (!curr.includes(otherSide)) {
-            let cb = (0.40 + (consecCo[k] || 0) * 0.15) * adapt.wConsec;
-            const a = Math.min(n, c);
-            const b = Math.max(n, c);
-            if ((last1.has(a - 1) || last1.has(b + 1)) && (last2.has(a) || last2.has(b))) {
-              cb += 0.28;
+    const base6 = [z1[0], z1[1], z2[0], z2[1], z3[0], z3[1]];
+    const rem = rangeArr(1, 33).sort((a, b) => scoreMap[b] - scoreMap[a] || a - b).filter(x => !base6.includes(x));
+    const currList = [...base6];
+    for (let step = 0; step < 6; step++) {
+      let bestN = rem[0];
+      let bestVal = -1e9;
+      const z3Cnt = currList.filter(x => x >= 23).length;
+      for (const n of rem.slice(0, 8)) {
+        let val = scoreMap[n];
+        for (const c of currList) {
+          const k = `${Math.min(n, c)}_${Math.max(n, c)}`;
+          val += (co[k] || 0) * 0.15;
+          if (Math.abs(n - c) === 1) {
+            const otherSide = n - (c - n);
+            if (!currList.includes(otherSide)) {
+              let cb = (0.40 + (consecCo[k] || 0) * 0.15) * adapt.wConsec;
+              const a = Math.min(n, c);
+              const b = Math.max(n, c);
+              if ((last1.has(a - 1) || last1.has(b + 1)) && (last2.has(a) || last2.has(b))) {
+                cb += 0.28;
+              }
+              val += cb;
             }
-            val += cb;
           }
         }
+        // Guarantee >=3 high-zone balls (23-33) by 11-ball pool
+        if (currList.length >= 8 && z3Cnt < 3 && n >= 23) val += 0.8;
+        if (val > bestVal || (val === bestVal && n < bestN)) {
+          bestVal = val;
+          bestN = n;
+        }
       }
-      if (val > bestVal || (val === bestVal && n < bestN)) {
-        bestVal = val;
-        bestN = n;
+      currList.push(bestN);
+      rem.splice(rem.indexOf(bestN), 1);
+    }
+    // Build second low-overlap 8-red ticket (for 2x(8+1) = 112 yuan second-prize strategy)
+    const primary8 = currList.slice(0, 8);
+    const restAll = rangeArr(1, 33).sort((a, b) => scoreMap[b] - scoreMap[a] || a - b).filter(x => !primary8.includes(x));
+    const pair2 = [primary8[0], primary8[1]];
+    const byZ = [restAll.filter(x => x <= 11), restAll.filter(x => x >= 12 && x <= 22), restAll.filter(x => x >= 23)];
+    for (let r = 0; r < 2; r++) {
+      for (const zb of byZ) {
+        const pick = zb.find(x => !pair2.includes(x));
+        if (pick && pair2.length < 8) pair2.push(pick);
       }
     }
-    curr.push(bestN);
-    rem.splice(rem.indexOf(bestN), 1);
+    for (const x of restAll) { if (pair2.length >= 8) break; if (!pair2.includes(x)) pair2.push(x); }
+    return { curr: currList, pair2: pair2.sort((a, b) => a - b) };
   }
+
+  const planASeq = selectSSQRedPool(baseScores);
+  const planBSeq = crowdActive ? selectSSQRedPool(scores) : planASeq;
+  const curr = planBSeq.curr;
 
   // Blue Ball Multi-Factor Model (Omission Hazard + Multi-Horizon + Markov Road/Parity + KNN)
   const blueOm = {}, bf12 = {}, bf32 = {}, bf80 = {}, bTrans = {}, knnB = {};
@@ -4593,31 +5217,32 @@ async function handleCPPredict(env) {
     bScores[b] = bs;
   }
 
+  // v10.0: Blue ball is 100% INDEPENDENT of red balls (NO red/blue overlap ban!)
   const sortedBlues = rangeArr(1, 16).sort((a, b) => bScores[b] - bScores[a] || a - b);
-  const top1B = sortedBlues[0] || 3;
-  let chosenBlueNum = top1B;
-  let finalRedsCurr = curr.slice(0, 11);
-
-  if (finalRedsCurr.includes(top1B)) {
-    const disjointB = sortedBlues.find(b => !finalRedsCurr.includes(b)) || top1B;
-    if ((bScores[top1B] - bScores[disjointB]) < 0.25) {
-      chosenBlueNum = disjointB;
-    } else {
-      chosenBlueNum = top1B;
-      finalRedsCurr = curr.filter(x => x !== top1B).slice(0, 11);
-    }
-  }
+  const blueIsFixed = Boolean(cfg.fixedSsqBlue && cfg.fixedSsqBlue >= 1 && cfg.fixedSsqBlue <= 16);
+  const chosenBlueNum = blueIsFixed ? cfg.fixedSsqBlue : (sortedBlues[0] || 3);
+  const finalRedsCurr = curr.slice(0, 11);
 
   const bestBlue = String(chosenBlueNum).padStart(2, "0");
   const reds8 = finalRedsCurr.slice(0, 8).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+  const reds8PlanA = planASeq.curr.slice(0, 8).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
+  const reds8Pair2 = planBSeq.pair2.map(n => String(n).padStart(2, "0"));
   const reds9 = finalRedsCurr.slice(0, 9).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
   const reds10 = finalRedsCurr.slice(0, 10).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
   const reds11 = finalRedsCurr.slice(0, 11).sort((a, b) => a - b).map(n => String(n).padStart(2, "0"));
 
-  // Invariant assertions: unique items & 0-overlap with blue
-  if (new Set(reds8).size !== 8 || new Set(reds9).size !== 9 || new Set(reds10).size !== 10 || new Set(reds11).size !== 11 || reds11.includes(bestBlue)) {
-    throw new Error("SSQ invariant check failed: duplicate or red/blue overlap");
+  // Invariant assertions: unique items per red pool (red & blue are independent drums!)
+  if (new Set(reds8).size !== 8 || new Set(reds9).size !== 9 || new Set(reds10).size !== 10 || new Set(reds11).size !== 11) {
+    throw new Error("SSQ invariant check failed: duplicate red numbers in pool");
   }
+
+  const strategyVer = crowdActive ? "cp-v10.0-crowd" : "cp-v10.0-clean";
+  const crowdStatusTag = !cfg.crowdExcludeEnabled
+    ? "[网上排除开关: 关闭]"
+    : crowdActive
+      ? `[网上反拥挤开启 λ=${cfg.crowdExcludeWeight} | 样本=${crowdData.sample_size}篇 | 避开扎堆: ${crowdExcludedTop.map(x => x.num).join(",")}]`
+      : `[网上反拥挤开启 | 暂未抓到本期样本(${(crowdData && crowdData.errors && crowdData.errors[0]) || "降级为纯模型"})]`;
+  const blueLabel = blueIsFixed ? `蓝球 ${bestBlue}(固定守号)` : `蓝球 ${bestBlue}(独立选号/可用自守)`;
 
   // Save to cp_prediction_plans in D1
   if (env.DB) {
@@ -4633,10 +5258,16 @@ async function handleCPPredict(env) {
           label: p.label,
           ticket_count: 1,
           sample_reds: [p.reds],
+          plan_a_reds8: reds8PlanA.join(","),
+          pair2_reds8: reds8Pair2.join(","),
           blues: bestBlue,
+          blue_is_fixed: blueIsFixed,
           bet_count: p.cost / 2,
           cost: p.cost,
-          adaptive_label: adapt.label,
+          crowd_active: crowdActive,
+          crowd_excluded: crowdExcludedTop,
+          cooldown_enabled: cfg.cooldownEnabled,
+          adaptive_label: crowdStatusTag,
           adaptive_weights: adapt.metrics
         });
         await env.DB.prepare(`
@@ -4644,25 +5275,42 @@ async function handleCPPredict(env) {
             issue_code, strategy_version, plan_type, bet_type, budget, ticket_count,
             bet_count, cost, blues, summary_json, status, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'predicted', datetime('now'), datetime('now'))
-        `).bind(nextIssue, "cp-v9.0-adaptive", p.type, `${p.count}红+1蓝复式`, p.cost, 1, p.cost / 2, p.cost, bestBlue, summaryJson).run();
+        `).bind(nextIssue, strategyVer, p.type, `${p.count}红+1蓝复式`, p.cost, 1, p.cost / 2, p.cost, bestBlue, summaryJson).run();
       }
 
       await env.DB.prepare(`
         INSERT OR REPLACE INTO settings (key, value, updated_at)
         VALUES ('ssq.adaptive_weights', ?, datetime('now'))
-      `).bind(JSON.stringify(adapt)).run();
+      `).bind(JSON.stringify({ ...adapt, crowdActive, crowdExcludedTop, cooldownEnabled: cfg.cooldownEnabled })).run();
     } catch (e) {
       console.error("Failed to store cp_prediction_plans:", e);
       throw e;
     }
   }
 
-  const summaryText = `第 ${nextIssue} 期预测\n${adapt.label}\n 8+1:  红球 ${reds8.join(",")}，蓝球 ${bestBlue}，成本 56 元\n 9+1:  红球 ${reds9.join(",")}，蓝球 ${bestBlue}，成本 168 元\n10+1: 红球 ${reds10.join(",")}，蓝球 ${bestBlue}，成本 420 元\n11+1: 红球 ${reds11.join(",")}，蓝球 ${bestBlue}，成本 924 元`;
+  const summaryLines = [
+    `第 ${nextIssue} 期双色球预测（v10.0 冲二等版）`,
+    crowdStatusTag,
+    `【主推 8+1（56元）】红球 ${reds8.join(",")}｜${blueLabel}`,
+    `【冲二等 2×(8+1)（112元,覆盖14红）】组1: ${reds8.join(",")} ｜ 组2: ${reds8Pair2.join(",")}`,
+    `【参考 9+1（168元）】红球 ${reds9.join(",")}｜${blueLabel}`
+  ];
+  if (crowdActive) {
+    summaryLines.push(`【方案A 纯模型对照 8+1】红球 ${reds8PlanA.join(",")}`);
+  }
+  summaryLines.push(`10+1: 红球 ${reds10.join(",")}（420元）`);
+  summaryLines.push(`11+1: 红球 ${reds11.join(",")}（924元）`);
+  const summaryText = summaryLines.join("\n");
 
   return {
     ok: true,
     issue_code: nextIssue,
+    strategy_version: strategyVer,
+    crowd_active: crowdActive,
+    crowd_excluded: crowdExcludedTop,
     reds8,
+    reds8_plan_a: reds8PlanA,
+    reds8_pair2: reds8Pair2,
     reds9,
     reds10,
     reds11,
@@ -4771,21 +5419,67 @@ async function handleCPCheckResult(env) {
       const cost = plan.cost || 0;
 
       let planBonus = 0;
+      const pReds = sample.split(",").map(n => parseInt(n.trim(), 10)).filter(n => !isNaN(n));
+      const pBlues = blues.split(",").map(n => parseInt(n.trim(), 10)).filter(n => !isNaN(n));
+      const hitRedCount = pReds.filter(n => draw.reds.includes(n)).length;
+      const hitBlueCount = pBlues.includes(draw.blue) ? 1 : 0;
       if (plan.result_json) {
         try {
           const resObj = JSON.parse(plan.result_json);
           planBonus = resObj.total_bonus || 0;
         } catch(_) {}
       } else {
-        const pReds = sample.split(",").map(n => parseInt(n.trim(), 10)).filter(n => !isNaN(n));
-        const pBlues = blues.split(",").map(n => parseInt(n.trim(), 10)).filter(n => !isNaN(n));
         if (pReds.length >= 6) {
           planBonus = calcSSQPrize(pReds, pBlues, draw.reds, draw.blue);
+        }
+        if (env.DB) {
+          try {
+            const resPayload = JSON.stringify({
+              draw_date: draw.draw_date,
+              draw_reds: redsStr,
+              draw_blue: blueStr,
+              hit_red: hitRedCount,
+              hit_blue: hitBlueCount,
+              total_bonus: planBonus
+            });
+            await env.DB.prepare(
+              "UPDATE cp_prediction_plans SET status = 'settled', draw_date = ?, result_json = ?, updated_at = datetime('now') WHERE id = ?"
+            ).bind(draw.draw_date, resPayload, plan.id).run();
+          } catch (_) {}
         }
       }
 
       lines.push(`\n${label}: 红球 ${sample}，蓝球 ${blues}，成本 ${cost} 元`);
-      lines.push(`中奖金额：${planBonus}元`);
+      lines.push(`命中：${hitRedCount}红 + ${hitBlueCount}蓝｜中奖金额：${planBonus}元`);
+
+      // A/B comparison & 2x(8+1) review on main plan
+      if (plan.plan_type === "main") {
+        if (summary.plan_a_reds8 && summary.crowd_active) {
+          const aReds = String(summary.plan_a_reds8).split(",").map(n => parseInt(n.trim(), 10)).filter(n => !isNaN(n));
+          const aHit = aReds.filter(n => draw.reds.includes(n)).length;
+          lines.push(`【A/B 对照】方案B(反拥挤)中 ${hitRedCount} 红 vs 方案A(纯模型)中 ${aHit} 红`);
+        }
+        if (summary.pair2_reds8) {
+          const p2Reds = String(summary.pair2_reds8).split(",").map(n => parseInt(n.trim(), 10)).filter(n => !isNaN(n));
+          const p2Hit = p2Reds.filter(n => draw.reds.includes(n)).length;
+          const p2Bonus = p2Reds.length >= 6 ? calcSSQPrize(p2Reds, pBlues, draw.reds, draw.blue) : 0;
+          lines.push(`【冲二等 2×(8+1) 组2】红球 ${summary.pair2_reds8} → 命中 ${p2Hit} 红（+${p2Bonus}元）`);
+        }
+      }
+    }
+
+    // Crowd hot vs cold audit if recorded for this issue
+    if (env.DB) {
+      try {
+        const cr = await env.DB.prepare("SELECT sample_size, hot_crowd_nums, cold_crowd_nums FROM crowd_consensus WHERE lottery_type = 'ssq' AND issue_code = ? LIMIT 1").bind(issueCode).first();
+        if (cr && Number(cr.sample_size) > 0) {
+          const hotArr = String(cr.hot_crowd_nums || "").split(",").map(x => parseInt(x, 10)).filter(Boolean);
+          const coldArr = String(cr.cold_crowd_nums || "").split(",").map(x => parseInt(x, 10)).filter(Boolean);
+          const hotHits = hotArr.filter(x => draw.reds.includes(x));
+          const coldHits = coldArr.filter(x => draw.reds.includes(x));
+          lines.push(`\n【全网拥挤度检验】本期样本 ${cr.sample_size} 篇：全网最扎堆8号中 ${hotHits.length} 个(${hotHits.map(n=>String(n).padStart(2,"0")).join(",") || "无"})｜全网最冷门8号中 ${coldHits.length} 个(${coldHits.map(n=>String(n).padStart(2,"0")).join(",") || "无"})`);
+        }
+      } catch (_) {}
     }
   } else {
     const mainReds = [2, 5, 6, 14, 15, 18, 24, 28];
@@ -4943,18 +5637,89 @@ async function handleDLTCheckResult(env) {
     }
   }
 
+  let planAFront8 = null;
+  let dan1Tuo8 = null;
+  if (plan && plan.singles_detail) {
+    try {
+      const singles = JSON.parse(plan.singles_detail);
+      if (Array.isArray(singles)) {
+        for (const item of singles) {
+          if (item && item.ticket_type === "plan_a_baseline" && item.front) {
+            planAFront8 = item.front.split(/\s+/).filter(Boolean);
+          } else if (item && item.ticket_type === "dan1_tuo8" && item.dan && item.tuo) {
+            dan1Tuo8 = { dan: item.dan, tuo: item.tuo.split(/\s+/).filter(Boolean) };
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  const hitF8 = front8.filter(n => draw.win_front.includes(n)).length;
+  const hitB2 = baseBack.filter(n => draw.win_back.includes(n)).length;
+  const hitF10 = front10.filter(n => draw.win_front.includes(n)).length;
+  const hitF11 = front11.filter(n => draw.win_front.includes(n)).length;
+
   const bonus8 = calcDLTPrize(front8, baseBack, draw.win_front, draw.win_back);
   const bonus10 = calcDLTPrize(front10, baseBack, draw.win_front, draw.win_back);
   const bonus11 = calcDLTPrize(front11, baseBack, draw.win_front, draw.win_back);
 
   lines.push(`\n 8+2:  前区 ${front8.join(",")}，后区 ${baseBack.join(",")}，成本 112 元`);
-  lines.push(`中奖金额：${bonus8}元`);
+  lines.push(`命中：${hitF8}前 + ${hitB2}后｜中奖金额：${bonus8}元`);
+
+  let abSummary = "";
+  if (planAFront8 && planAFront8.length === 8) {
+    const hitFA = planAFront8.filter(n => draw.win_front.includes(n)).length;
+    abSummary = `方案B(反拥挤)前区中 ${hitF8} 个 vs 方案A(纯模型)中 ${hitFA} 个`;
+    lines.push(`【A/B 对照】${abSummary}`);
+  }
+  if (dan1Tuo8) {
+    const danHit = draw.win_front.includes(dan1Tuo8.dan) ? 1 : 0;
+    const tuoHit = dan1Tuo8.tuo.filter(n => draw.win_front.includes(n)).length;
+    lines.push(`【冲二等 1胆+8拖(140元)】胆 ${dan1Tuo8.dan}(${danHit ? "中" : "未中"}) + 拖中 ${tuoHit} 个（合计覆盖命中 ${danHit + tuoHit}/5 前区）`);
+  }
 
   lines.push(`\n10+2: 前区 ${front10.join(",")}，后区 ${baseBack.join(",")}，成本 504 元`);
-  lines.push(`中奖金额：${bonus10}元`);
+  lines.push(`命中：${hitF10}前 + ${hitB2}后｜中奖金额：${bonus10}元`);
 
   lines.push(`\n11+2: 前区 ${front11.join(",")}，后区 ${baseBack.join(",")}，成本 924 元`);
-  lines.push(`中奖金额：${bonus11}元`);
+  lines.push(`命中：${hitF11}前 + ${hitB2}后｜中奖金额：${bonus11}元`);
+
+  // Crowd hot vs cold audit + persist structured review into dlt_reviews
+  let crowdAuditLine = "";
+  if (env.DB) {
+    try {
+      const cr = await env.DB.prepare("SELECT sample_size, hot_crowd_nums, cold_crowd_nums FROM crowd_consensus WHERE lottery_type = 'dlt' AND issue_code = ? LIMIT 1").bind(drawNum).first();
+      if (cr && Number(cr.sample_size) > 0) {
+        const hotArr = String(cr.hot_crowd_nums || "").split(",").filter(Boolean);
+        const coldArr = String(cr.cold_crowd_nums || "").split(",").filter(Boolean);
+        const hotHits = hotArr.filter(x => draw.win_front.includes(x));
+        const coldHits = coldArr.filter(x => draw.win_front.includes(x));
+        crowdAuditLine = `全网样本 ${cr.sample_size} 份：最扎堆8号中 ${hotHits.length} 个(${hotHits.join(",") || "无"})｜最冷门8号中 ${coldHits.length} 个(${coldHits.join(",") || "无"})`;
+        lines.push(`\n【全网拥挤度检验】${crowdAuditLine}`);
+      }
+      const reviewTime = new Date().toISOString().replace("T", " ").slice(0, 19);
+      await env.DB.prepare(`
+        INSERT INTO dlt_reviews (
+          draw_num, review_time, plan_id, top_prize_level, prize_amount,
+          main_hit_summary, ref_hit_summary, comparison_text, miss_reason, fix_direction, review_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        drawNum,
+        reviewTime,
+        plan ? plan.id : null,
+        bonus8 > 0 ? `8+2中${bonus8}元` : "未中奖",
+        bonus8,
+        `8+2:${hitF8}+${hitB2}`,
+        `10+2:${hitF10}+${hitB2} / 11+2:${hitF11}+${hitB2}`,
+        abSummary || "",
+        crowdAuditLine || "",
+        "v10.0自动复盘入库",
+        lines.join("\n")
+      ).run();
+    } catch (e) {
+      console.error("[handleDLTCheckResult] review persist failed:", e);
+    }
+  }
 
   let autoRecText = "";
   let autoError = "";
@@ -6081,10 +6846,10 @@ async function handleGetDLTOmission(url, env) {
 
 async function handleScheduledTasks(env) {
   const now = new Date();
-  const shTime = new Date(now.getTime() + (8 * 60 + now.getTimezoneOffset()) * 60000);
-  const hour = shTime.getHours();
-  const minute = shTime.getMinutes();
-  const weekday = shTime.getDay();
+  const shTime = new Date(now.getTime() + 8 * 3600 * 1000);
+  const hour = shTime.getUTCHours();
+  const minute = shTime.getUTCMinutes();
+  const weekday = (shTime.getUTCDay() + 6) % 7; // 0=Mon .. 6=Sun, matching computeNextRunAt & D1 settings
   const currentHHMM = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
 
   const scheduleMap = {};
@@ -6129,6 +6894,36 @@ async function handleScheduledTasks(env) {
     "shence.order_reconcile", "facebook.yesterday_summary",
     "builders.daily_digest"
   ];
+
+  // Pre-fetch online crowd consensus daily at 17:00 (both SSQ & DLT) when crowd exclusion switch is ON
+  if (env && env.DB && hour === 17 && minute >= 0 && minute <= 4) {
+    try {
+      const lCfg = await getLotteryStrategyConfig(env);
+      if (lCfg.crowdExcludeEnabled) {
+        const lockName = "cron.task.lottery.crowd_prefetch";
+        const lockOwner = await acquireMFoodLease(env, lockName, 240000);
+        if (lockOwner) {
+          try {
+            const latestSsq = await env.DB.prepare("SELECT issue_code FROM ssq_draws ORDER BY issue_code DESC LIMIT 1").first();
+            const nextSsq = latestSsq && latestSsq.issue_code ? String(Number(latestSsq.issue_code) + 1) : "";
+            if (nextSsq) await fetchCrowdConsensus(env, "ssq", nextSsq, { force: true });
+
+            const latestDlt = await env.DB.prepare("SELECT draw_num FROM dlt_results ORDER BY draw_num DESC LIMIT 1").first();
+            if (latestDlt && latestDlt.draw_num) {
+              const y = parseInt(String(latestDlt.draw_num).slice(0, 2), 10) || 26;
+              const seq = parseInt(String(latestDlt.draw_num).slice(2), 10) || 139;
+              const nextDlt = seq >= 155 ? `${String(y + 1).padStart(2, "0")}001` : `${String(y).padStart(2, "0")}${String(seq + 1).padStart(3, "0")}`;
+              await fetchCrowdConsensus(env, "dlt", nextDlt, { force: true });
+            }
+          } finally {
+            await releaseMFoodLease(env, lockOwner, lockName);
+          }
+        }
+      }
+    } catch (e) {
+      console.error("[handleScheduledTasks:crowd_prefetch] failed:", e);
+    }
+  }
 
   for (const taskId of allTaskIds) {
     const isEnabled = enabledMap[taskId] !== undefined ? enabledMap[taskId] : true;

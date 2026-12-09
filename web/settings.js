@@ -16,11 +16,6 @@ const testDeepseekBtn = document.querySelector("#testDeepseekBtn");
 const mfoodForm = document.querySelector("#mfoodForm");
 const mfoodState = document.querySelector("#mfoodState");
 
-const mfoodLoginStatusBadge = document.querySelector("#mfoodLoginStatusBadge");
-const mfoodTokenStatusBadge = document.querySelector("#mfoodTokenStatusBadge");
-const mfoodTokenInfo = document.querySelector("#mfoodTokenInfo");
-const mfoodCurrentToken = document.querySelector("#mfoodCurrentToken");
-const checkMFoodTokenBtn = document.querySelector("#checkMFoodTokenBtn");
 const loginMFoodBtn = document.querySelector("#loginMFoodBtn");
 
 const mfoodFields = {
@@ -35,25 +30,101 @@ const mfoodFields = {
   },
 };
 
+const settingsScrollContainer = document.querySelector(".settings-scroll-container");
+const settingsLocalLinks = Array.from(document.querySelectorAll(".settings-local-link"));
+const settingsSections = settingsLocalLinks
+  .map((link) => document.querySelector(link.getAttribute("href")))
+  .filter(Boolean);
+let settingsNavigationTarget = "";
+let settingsNavigationTimer = null;
+
+function setActiveSettingsLink(id) {
+  settingsLocalLinks.forEach((link) => {
+    const active = link.getAttribute("href") === `#${id}`;
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "location");
+    else link.removeAttribute("aria-current");
+  });
+}
+
+function updateActiveSettingsLink() {
+  if (!settingsScrollContainer || !settingsSections.length) return;
+  if (settingsNavigationTarget) {
+    const target = document.getElementById(settingsNavigationTarget);
+    if (target) {
+      const targetTop = target.getBoundingClientRect().top - settingsScrollContainer.getBoundingClientRect().top;
+      if (Math.abs(targetTop - 20) < 8) {
+        settingsNavigationTarget = "";
+      } else {
+        setActiveSettingsLink(settingsNavigationTarget);
+        return;
+      }
+    }
+  }
+  const rootTop = settingsScrollContainer.getBoundingClientRect().top;
+  const marker = rootTop + 80;
+  let current = settingsSections[0];
+  settingsSections.forEach((section) => {
+    if (section.getBoundingClientRect().top <= marker) current = section;
+  });
+  setActiveSettingsLink(current.id);
+}
+
+settingsLocalLinks.forEach((link) => {
+  link.addEventListener("click", (event) => {
+    const target = document.querySelector(link.getAttribute("href"));
+    if (!target) return;
+    event.preventDefault();
+    settingsNavigationTarget = target.id;
+    setActiveSettingsLink(target.id);
+    const containerTop = settingsScrollContainer.getBoundingClientRect().top;
+    const targetTop = target.getBoundingClientRect().top;
+    settingsScrollContainer.scrollTo({ top: Math.max(0, settingsScrollContainer.scrollTop + targetTop - containerTop - 20), behavior: "smooth" });
+    window.clearTimeout(settingsNavigationTimer);
+    settingsNavigationTimer = window.setTimeout(() => {
+      settingsNavigationTarget = "";
+      updateActiveSettingsLink();
+    }, 700);
+  });
+});
+
+if (settingsScrollContainer) {
+  settingsScrollContainer.addEventListener("scroll", updateActiveSettingsLink, { passive: true });
+  window.addEventListener("resize", updateActiveSettingsLink);
+  requestAnimationFrame(updateActiveSettingsLink);
+}
+
 async function api(path, options = {}) {
-  const token = localStorage.getItem("token");
+  const token = localStorage.getItem("traeclaw_token");
   const headers = {
     "Content-Type": "application/json",
+    ...(token ? { "Authorization": `Bearer ${token}` } : {}),
     ...options.headers,
   };
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
   const response = await fetch(path, {
     ...options,
+    credentials: "same-origin",
     headers,
   });
   if (response.status === 401) {
-    localStorage.removeItem("token");
-    window.location.href = "/login";
+    localStorage.removeItem("traeclaw_token");
+    window.location.href = "/login.html";
     return new Promise(() => {});
   }
-  const payload = await response.json();
+  const responseText = await response.text();
+  let payload = {};
+  try {
+    payload = responseText ? JSON.parse(responseText) : {};
+  } catch (_) {
+    if (responseText.trim().startsWith("<")) {
+      if (response.status === 401 || response.status === 403 || responseText.includes("login")) {
+        window.location.href = "/login.html";
+        return new Promise(() => {});
+      }
+      throw new Error(`伺服器回應異常 (HTTP ${response.status})`);
+    }
+    throw new Error(response.ok ? "API 回應格式錯誤" : `API 請求失敗（HTTP ${response.status}）`);
+  }
   if (!response.ok) {
     throw new Error(payload.error || `HTTP ${response.status}`);
   }
@@ -66,8 +137,13 @@ async function loadTelegram() {
   telegramEnabled.checked = Boolean(settings.enabled);
   telegramChat.value = settings.chat_id || "";
   telegramToken.value = "";
+  if (settings.configured) {
+    telegramToken.placeholder = "已配置，留空則保留現有值";
+  } else {
+    telegramToken.placeholder = "輸入 Bot Token";
+  }
   telegramState.textContent = settings.configured ? "已配置" : "未配置";
-  telegramState.className = settings.configured ? "badge success" : "badge";
+  telegramState.className = settings.configured ? "badge bg-success-lt text-success" : "badge bg-secondary-lt text-secondary";
 }
 
 async function loadAiSettings() {
@@ -77,12 +153,17 @@ async function loadAiSettings() {
   aiDefaultProvider.value = settings.default_provider || "deepseek";
   aiDeepseekApiBase.value = settings.deepseek_api_base || "";
   aiDeepseekApiKey.value = "";
+  if (settings.deepseek_api_key_configured) {
+    aiDeepseekApiKey.placeholder = "已配置，留空則保留現有值";
+  } else {
+    aiDeepseekApiKey.placeholder = "輸入 DeepSeek API Key";
+  }
   aiDeepseekModel.value = settings.deepseek_model || "deepseek-chat";
   aiGeminiCliEnabled.checked = Boolean(settings.gemini_cli_enabled);
   aiGeminiCliCommand.value = settings.gemini_cli_command || "gemini";
   const configured = settings.deepseek_api_key_configured || settings.gemini_cli_enabled;
   aiState.textContent = configured ? "已配置" : "未配置";
-  aiState.className = configured ? "badge success" : "badge";
+  aiState.className = configured ? "badge bg-success-lt text-success" : "badge bg-secondary-lt text-secondary";
 }
 
 async function loadMFood() {
@@ -95,30 +176,18 @@ async function loadMFood() {
       const input = document.querySelector(selector);
       if (input.type === "password") {
         input.value = "";
+        if (settings[section]?.configured) {
+          input.placeholder = "已配置，留空則保留現有值";
+        } else {
+          input.placeholder = "請輸入密鑰或雜湊";
+        }
       } else {
         input.value = settings[section]?.[field] || "";
       }
     }
   }
   mfoodState.textContent = `${configuredCount}/2`;
-  mfoodState.className = configuredCount === 2 ? "badge success" : configuredCount > 0 ? "badge running" : "badge";
-
-  if (settings.login?.token_configured) {
-    mfoodLoginStatusBadge.textContent = "已登录";
-    mfoodLoginStatusBadge.className = "badge success";
-    mfoodTokenInfo.style.display = "block";
-    mfoodCurrentToken.textContent = settings.login.token;
-  } else {
-    mfoodLoginStatusBadge.textContent = "未登录";
-    mfoodLoginStatusBadge.className = "badge";
-    mfoodTokenInfo.style.display = "none";
-    mfoodCurrentToken.textContent = "";
-  }
-
-  const lastCheckTimeEl = document.querySelector("#mfoodLastCheckTime");
-  if (lastCheckTimeEl) {
-    lastCheckTimeEl.textContent = settings.login?.last_check_time || "无";
-  }
+  mfoodState.className = configuredCount === 2 ? "badge bg-success-lt text-success" : configuredCount > 0 ? "badge bg-warning-lt text-warning" : "badge bg-secondary-lt text-secondary";
 }
 
 
@@ -254,46 +323,17 @@ mfoodShenceForm.addEventListener("submit", (event) => {
 
 
 
-checkMFoodTokenBtn.addEventListener("click", async () => {
-  checkMFoodTokenBtn.disabled = true;
-  mfoodTokenStatusBadge.textContent = "检测中...";
-  mfoodTokenStatusBadge.className = "badge running";
-  try {
-    const res = await api("/api/settings/mfood/check", { method: "POST" });
-    if (res.ok) {
-      mfoodTokenStatusBadge.textContent = `有效 (${res.status})`;
-      mfoodTokenStatusBadge.className = "badge success";
-      showToast("Token 有效", "success");
-    } else {
-      mfoodTokenStatusBadge.textContent = `无效 (${res.status})`;
-      mfoodTokenStatusBadge.className = "badge failed";
-      showToast(`Token 无效: ${res.status}`, "error");
-    }
-  } catch (err) {
-    mfoodTokenStatusBadge.textContent = "检测失败";
-    mfoodTokenStatusBadge.className = "badge failed";
-    showError(err);
-  } finally {
-    checkMFoodTokenBtn.disabled = false;
-    await loadMFood();
-  }
-});
-
 loginMFoodBtn.addEventListener("click", async () => {
   if (!confirm("确定要启动浏览器进行手动登录吗？这可能需要几十秒钟。")) {
     return;
   }
   loginMFoodBtn.disabled = true;
   loginMFoodBtn.textContent = "正在登录...";
-  mfoodTokenStatusBadge.textContent = "获取中...";
-  mfoodTokenStatusBadge.className = "badge running";
   try {
     const res = await api("/api/settings/mfood/login", { method: "POST" });
     if (res.ok) {
       showToast("手动登录成功，Token 已保存", "success");
       await loadMFood();
-      // Verify the new token automatically
-      checkMFoodTokenBtn.click();
     } else {
       showToast(`登录失败: ${res.error}`, "error");
     }
@@ -305,9 +345,10 @@ loginMFoodBtn.addEventListener("click", async () => {
   }
 });
 
-// Telegram 消息監聽模態彈窗及輪詢邏輯
+// Telegram 訊息監聽已移至主頁的 Telegram 功能頁；設定中心只保留通知設定。
 const openListenerBtn = document.querySelector("#openListenerBtn");
 const listenerModal = document.querySelector("#listenerModal");
+if (openListenerBtn && listenerModal) {
 const closeModalBtn = document.querySelector("#closeModalBtn");
 
 const listenerBadge = document.querySelector("#listenerBadge");
@@ -591,6 +632,7 @@ listenerModal.addEventListener("click", async (event) => {
     retryButton.disabled = false;
   }
 });
+}
 
 // Browser Scraping Tool Settings Logic
 const browserToolForm = document.querySelector("#browserToolForm");
@@ -621,7 +663,198 @@ if (browserToolForm) {
   });
 }
 
-Promise.all([loadTelegram(), loadAiSettings(), loadMFood(), loadBrowserSettings()]).catch(showError);
+const accountForm = document.querySelector("#accountForm");
+const accountUsername = document.querySelector("#accountUsername");
+const accountOldPassword = document.querySelector("#accountOldPassword");
+const accountNewPassword = document.querySelector("#accountNewPassword");
+const accountConfirmPassword = document.querySelector("#accountConfirmPassword");
+const accountMsg = document.querySelector("#accountMsg");
+const accountState = document.querySelector("#accountState");
+
+async function loadAccountSettings() {
+  try {
+    const payload = await api("/api/settings/account");
+    if (payload.username) {
+      if (accountUsername) accountUsername.value = payload.username;
+      if (accountState) accountState.textContent = payload.username;
+    }
+  } catch (e) {}
+}
+
+function accountBase64Url(bytes) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let binary = "";
+  data.forEach((byte) => { binary += String.fromCharCode(byte); });
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function accountFromBase64Url(text) {
+  const normalized = String(text).replace(/-/g, "+").replace(/_/g, "/");
+  return Uint8Array.from(atob(normalized + "=".repeat((4 - normalized.length % 4) % 4)), (char) => char.charCodeAt(0));
+}
+
+async function deriveAccountPasswordHash(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iterations = 310000;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const digest = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations, hash: "SHA-256" }, key, 256));
+  return `pbkdf2_sha256$${iterations}$${accountBase64Url(salt)}$${accountBase64Url(digest)}`;
+}
+
+async function makeAccountPasswordProof(password, challengePayload, username) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const digest = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", salt: accountFromBase64Url(challengePayload.salt), iterations: challengePayload.iterations, hash: "SHA-256" }, key, 256));
+  const hmacKey = await crypto.subtle.importKey("raw", digest, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const canonical = JSON.stringify(["change_password", username, challengePayload.challenge_id, challengePayload.challenge, "", ""]);
+  return accountBase64Url(await crypto.subtle.sign("HMAC", hmacKey, new TextEncoder().encode(canonical)));
+}
+
+if (accountForm) {
+  accountForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const username = accountUsername.value.trim();
+    const oldPassword = accountOldPassword.value;
+    const newPassword = accountNewPassword.value;
+    const confirmPassword = accountConfirmPassword.value;
+
+    if (!username) {
+      showAccountMsg("账号不能为空", "red");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      showAccountMsg("两次输入的新密码不一致", "red");
+      return;
+    }
+    if (newPassword.length < 12) {
+      showAccountMsg("新密码至少需要 12 位字符", "red");
+      return;
+    }
+
+    try {
+      const challengeResponse = await fetch("/api/login/challenge?purpose=change_password", { credentials: "same-origin" });
+      const challengePayload = await challengeResponse.json();
+      if (!challengeResponse.ok) throw new Error(challengePayload.error || "获取改密挑战失败");
+      const oldPasswordProof = await makeAccountPasswordProof(oldPassword, challengePayload, username);
+      const newPasswordHash = await deriveAccountPasswordHash(newPassword);
+      await api("/api/settings/account", {
+        method: "POST",
+        body: JSON.stringify({ username, challenge_id: challengePayload.challenge_id, challenge: challengePayload.challenge, password_proof: oldPasswordProof, new_password_hash: newPasswordHash })
+      });
+      showAccountMsg("账号密码修改成功！", "green");
+      if (accountState) accountState.textContent = username;
+      accountOldPassword.value = "";
+      accountNewPassword.value = "";
+      accountConfirmPassword.value = "";
+    } catch (err) {
+      showAccountMsg(err.message || "修改失败，请检查原密码", "red");
+    }
+  });
+}
+
+function showAccountMsg(msg, color) {
+  if (!accountMsg) return;
+  accountMsg.style.display = "block";
+  accountMsg.style.color = color === "green" ? "#10b981" : "#ef4444";
+  accountMsg.textContent = msg;
+}
+
+const lotteryStrategyForm = document.querySelector("#lotteryStrategyForm");
+const lotteryCrowdState = document.querySelector("#lotteryCrowdState");
+const lotteryCrowdExcludeEnabled = document.querySelector("#lotteryCrowdExcludeEnabled");
+const lotteryCooldownEnabled = document.querySelector("#lotteryCooldownEnabled");
+const lotteryCrowdExcludeWeight = document.querySelector("#lotteryCrowdExcludeWeight");
+const lotteryFixedDltBack = document.querySelector("#lotteryFixedDltBack");
+const lotteryFixedSsqBlue = document.querySelector("#lotteryFixedSsqBlue");
+const lotteryCrowdPreview = document.querySelector("#lotteryCrowdPreview");
+const testFetchDltCrowdBtn = document.querySelector("#testFetchDltCrowdBtn");
+const testFetchSsqCrowdBtn = document.querySelector("#testFetchSsqCrowdBtn");
+
+function renderCrowdPreview(payload) {
+  if (!lotteryCrowdPreview) return;
+  const lines = [];
+  const fmt = (label, row) => {
+    if (!row || !row.sample_size) return `${label}：暫無已抓取的當期擁擠度數據`;
+    return `${label}（第 ${row.issue_code} 期｜樣本 ${row.sample_size} 份｜來源 ${row.source || "-"}）：最扎堆避雷 [${row.hot_crowd_nums || "-"}] ｜ 最冷門 [${row.cold_crowd_nums || "-"}]`;
+  };
+  lines.push(fmt("大樂透", payload && payload.dlt));
+  lines.push(fmt("雙色球", payload && payload.ssq));
+  lotteryCrowdPreview.innerHTML = lines.map((l) => `<div>${l}</div>`).join("");
+}
+
+async function loadLotteryStrategySettings() {
+  if (!lotteryStrategyForm) return;
+  const payload = await api("/api/lottery/crowd");
+  const cfg = (payload && payload.config) || {};
+  const enabled = cfg.crowdExcludeEnabled !== false;
+  if (lotteryCrowdExcludeEnabled) lotteryCrowdExcludeEnabled.checked = enabled;
+  if (lotteryCooldownEnabled) lotteryCooldownEnabled.checked = cfg.cooldownEnabled !== false;
+  if (lotteryCrowdExcludeWeight) {
+    const wStr = String(cfg.crowdExcludeWeight ?? 1.2);
+    lotteryCrowdExcludeWeight.value = ["0.6", "1.2", "2.0"].includes(wStr) ? wStr : "1.2";
+  }
+  if (lotteryFixedDltBack) lotteryFixedDltBack.value = (cfg.raw && cfg.raw["lottery.fixed_dlt_back"]) || "";
+  if (lotteryFixedSsqBlue) lotteryFixedSsqBlue.value = (cfg.raw && cfg.raw["lottery.fixed_ssq_blue"]) || "";
+  if (lotteryCrowdState) {
+    lotteryCrowdState.textContent = enabled ? "反擁擠已開啟" : "反擁擠已關閉";
+    lotteryCrowdState.className = enabled ? "badge bg-success-lt text-success" : "badge bg-secondary-lt text-secondary";
+  }
+  renderCrowdPreview(payload);
+}
+
+if (lotteryStrategyForm) {
+  lotteryStrategyForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/settings/lottery", {
+        method: "POST",
+        body: JSON.stringify({
+          "lottery.crowd_exclude_enabled": lotteryCrowdExcludeEnabled && lotteryCrowdExcludeEnabled.checked ? "1" : "0",
+          "lottery.cooldown_enabled": lotteryCooldownEnabled && lotteryCooldownEnabled.checked ? "1" : "0",
+          "lottery.crowd_exclude_weight": (lotteryCrowdExcludeWeight && lotteryCrowdExcludeWeight.value) || "1.2",
+          "lottery.fixed_dlt_back": (lotteryFixedDltBack && lotteryFixedDltBack.value.trim()) || "",
+          "lottery.fixed_ssq_blue": (lotteryFixedSsqBlue && lotteryFixedSsqBlue.value.trim()) || ""
+        })
+      });
+      showToast("彩票反擁擠與策略開關保存成功", "success");
+      await loadLotteryStrategySettings();
+    } catch (err) {
+      showError(err);
+    }
+  });
+}
+
+async function triggerCrowdFetch(type, btn) {
+  if (!btn) return;
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.textContent = "抓取中...";
+  try {
+    const res = await api("/api/lottery/crowd/fetch", {
+      method: "POST",
+      body: JSON.stringify({ type })
+    });
+    if (res && res.ok) {
+      showToast(`${type === "dlt" ? "大樂透" : "雙色球"} 第 ${res.issue_code} 期抓取成功（樣本 ${res.sample_size} 份）`, "success");
+    } else {
+      showToast(`抓取未獲有效樣本：${(res && res.errors && res.errors.join("; ")) || "上游暫不可用"}`, "error");
+    }
+    await loadLotteryStrategySettings();
+  } catch (err) {
+    showError(err);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = orig;
+  }
+}
+
+if (testFetchDltCrowdBtn) {
+  testFetchDltCrowdBtn.addEventListener("click", () => triggerCrowdFetch("dlt", testFetchDltCrowdBtn));
+}
+if (testFetchSsqCrowdBtn) {
+  testFetchSsqCrowdBtn.addEventListener("click", () => triggerCrowdFetch("ssq", testFetchSsqCrowdBtn));
+}
+
+Promise.all([loadAccountSettings(), loadTelegram(), loadAiSettings(), loadMFood(), loadBrowserSettings(), loadLotteryStrategySettings()]).catch(showError);
 
 
 const logoutBtn = document.querySelector("#logoutBtn");
@@ -629,11 +862,9 @@ if (logoutBtn) {
   logoutBtn.addEventListener("click", async () => {
     try {
       await api("/api/logout", { method: "POST" });
-      localStorage.removeItem("token");
       window.location.href = "/login";
     } catch (err) {
       console.error("Logout failed:", err);
-      localStorage.removeItem("token");
       window.location.href = "/login";
     }
   });
